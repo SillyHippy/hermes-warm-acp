@@ -32,6 +32,8 @@ import contextlib
 import json
 import os
 import queue
+import shutil
+import sys
 import threading
 import time
 from typing import Any
@@ -43,12 +45,52 @@ from providers.base import ProviderProfile
 def _dbg_log(msg):
     try:
         import time as _t, traceback as _tb
-        with open("/root/.hermes/logs/vibe_plugin_debug.log", "a") as _f:
+        with open(_DBG_LOG_PATH, "a") as _f:
             _f.write(_t.strftime("%H:%M:%S") + " " + str(msg) + "\n")
     except Exception:
         pass
-_COMMAND = "/usr/local/lib/hermes-agent/venv/bin/python3"
-_ARGS = ("/root/.hermes/scripts/vibe_acp_rotator.py",)
+def _get_platform_config():
+    """Return platform-specific configuration for vibe-acp.
+
+    Detects Windows vs Unix-like systems and returns appropriate paths
+    for the vibe-acp binary, log files, and image cache directories.
+    """
+    is_windows = sys.platform == "win32" or os.name == "nt"
+
+    if is_windows:
+        # Windows: use LOCALAPPDATA for user-specific paths
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if not local_app_data:
+            local_app_data = os.path.expanduser("~\\AppData\\Local")
+        hermes_base = os.path.join(local_app_data, "hermes")
+
+        # Binary: try PATH first, then common Windows locations
+        binary_path = shutil.which("vibe-acp.exe") or shutil.which("vibe-acp")
+        if not binary_path:
+            for candidate in [
+                os.path.join(local_app_data, "bin", "vibe-acp.exe"),
+                os.path.join(local_app_data, "bin", "vibe-acp"),
+            ]:
+                if os.path.exists(candidate):
+                    binary_path = candidate
+                    break
+
+        command = binary_path or "vibe-acp.exe"
+        args = ()  # On Windows, vibe-acp.exe is called directly
+        dbg_log_path = os.path.join(hermes_base, "logs", "vibe_plugin_debug.log")
+        image_dir = os.path.join(hermes_base, "cache", "scratch", "vibe_acp_images")
+    else:
+        # Linux/macOS: existing behavior
+        command = "/usr/local/lib/hermes-agent/venv/bin/python3"
+        args = ("/root/.hermes/scripts/vibe_acp_rotator.py",)
+        dbg_log_path = "/root/.hermes/logs/vibe_plugin_debug.log"
+        image_dir = "/root/.hermes/cache/scratch/vibe_acp_images"
+
+    return command, args, dbg_log_path, image_dir
+
+
+# Platform-specific configuration
+_COMMAND, _ARGS, _DBG_LOG_PATH, _VIBE_IMAGE_DIR = _get_platform_config()
 
 # Errors that mean the WORKER's key is bad (rotate) rather than the prompt bad.
 _POISON_MARKERS = ("billing_vibe_budget_exhausted", "backend_out_of_capacity", "2304", "3505", "HTTP 401", "HTTP 402", "HTTP 429")
@@ -484,9 +526,6 @@ class WarmACPClient:
                 self._drop_slot_locked(slot)
             self._active_processes.clear()
             self.is_closed = True
-
-
-_VIBE_IMAGE_DIR = "/root/.hermes/cache/scratch/vibe_acp_images"
 
 
 def _save_acp_image(part: dict[str, Any]) -> str | None:
