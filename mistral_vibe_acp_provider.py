@@ -53,6 +53,37 @@ _ARGS = ("/root/.hermes/scripts/vibe_acp_rotator.py",)
 # Errors that mean the WORKER's key is bad (rotate) rather than the prompt bad.
 _POISON_MARKERS = ("billing_vibe_budget_exhausted", "backend_out_of_capacity", "2304", "3505", "HTTP 401", "HTTP 402", "HTTP 429")
 
+# Silence guard for the long ACP call. The base driver waits on a whole-request
+# deadline only (``_DEFAULT_TIMEOUT_SECONDS`` = 900s when the caller passes no
+# timeout), so a harness that is ALIVE but produces no session/update is
+# indistinguishable from a slow turn — a 2026-11-30 session sat mute for
+# 15 minutes on this path. Measured legitimate inter-event gap on a real
+# multi-tool turn: 131s (harness bash call + model think). Guard defaults to
+# 300s (~2.3x that) and any session/update counts as liveness.
+_IDLE_GUARD_ENV = "HERMES_ACP_STREAM_IDLE_TIMEOUT"
+_IDLE_GUARD_DEFAULT_SECONDS = 300.0
+# Bump when the guard's behaviour changes; also visible in plugin.yaml.
+_IDLE_GUARD_VERSION = "1.1.0"
+
+
+class WarmACPIdleTimeout(TimeoutError):
+    """No ACP event for the idle window: the hop is silent, not slow.
+
+    Distinct type so ``_drive_session`` can recycle the worker instead of
+    returning a wedged child (mid-turn or mid-tool-call) to the slot pool.
+    """
+
+
+def _idle_guard_seconds() -> float:
+    """Idle window in seconds: explicit env wins verbatim, else 300s clamped to [30, 900]."""
+    raw = os.environ.get(_IDLE_GUARD_ENV)
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except (TypeError, ValueError):
+            pass
+    return max(30.0, min(900.0, _IDLE_GUARD_DEFAULT_SECONDS))
+
 
 def _prefixed(model: str) -> str:
     return f"mistral-vibe-acp/{model}"
@@ -227,7 +258,7 @@ class WarmACPClient:
             template_wait_ctx = None
 
             def _request(method: str, params: dict[str, Any], *, text_parts=None, reasoning_parts=None,
-                         deadline_override: float | None = None) -> Any:
+                         deadline_override: float | None = None, idle_guard: float | None = None) -> Any:
                 request_id = next(request_ids)
                 try:
                     proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
@@ -236,11 +267,26 @@ class WarmACPClient:
                     if proc.poll() is None:
                         raise
                 wait_deadline = deadline if deadline_override is None else deadline_override
+                # Idle guard: any server->client message (text chunk, thought, tool_call,
+                # tool_call_update, usage_update, permission/fs request) is liveness.
+                idle_window = idle_guard if idle_guard else None
+                idle_deadline = (time.monotonic() + idle_window) if idle_window else None
                 while time.monotonic() < wait_deadline and proc.poll() is None:
                     try:
                         msg = inbox.get(timeout=0.1)
                     except queue.Empty:
+                        if idle_deadline is not None and time.monotonic() >= idle_deadline:
+                            _dbg_log("idle guard fired: %.0fs with no ACP event during %s (model=%r)"
+                                     % (idle_window, method, model))
+                            raise WarmACPIdleTimeout(
+                                "Warm ACP idle timeout: no event from the vibe-acp harness for %.0fs "
+                                "during %s (model=%s). The worker was silent, not slow, so it was "
+                                "recycled; retry or fall back. Override the window with %s."
+                                % (idle_window, method, model or self.placeholder_model, _IDLE_GUARD_ENV)
+                            )
                         continue
+                    if idle_deadline is not None:
+                        idle_deadline = time.monotonic() + idle_window
                     if self._handle(msg, process=proc, cwd=tpl._acp_cwd,
                                     text_parts=text_parts, reasoning_parts=reasoning_parts,
                                     allow_file_requests=allow_file_requests, on_chunk=on_chunk):
@@ -295,7 +341,8 @@ class WarmACPClient:
             reasoning_parts: list[str] = []
             prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text or ""}]}
             try:
-                _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts)
+                _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
+                         idle_guard=_idle_guard_seconds())
             finally:
                 # reap the ACP session so the harness does not accumulate them
                 with contextlib.suppress(Exception):
@@ -311,7 +358,9 @@ class WarmACPClient:
                             break
             return "".join(text_parts), "".join(reasoning_parts)
         except (RuntimeError, TimeoutError, OSError) as exc:
-            healthy = not _is_poisonous(str(exc))
+            # An idle-timeout worker is silent mid-turn: recycle it (never hand a
+            # half-run harness session to the next request). Key faults still rotate.
+            healthy = not isinstance(exc, WarmACPIdleTimeout) and not _is_poisonous(str(exc))
             raise
         finally:
             self._release_slot(slot, healthy=healthy)
@@ -421,13 +470,14 @@ class WarmACPClient:
                 emitted = 0
                 stream_id = f"chatcmpl-acp-{time.time_ns()}"
                 def _chunk(delta_text: str):
-                    return {
-                        "id": stream_id,
-                        "object": "chat.completion.chunk",
-                        "created": int(time.time()),
-                        "model": mid,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": delta_text}, "finish_reason": None}],
-                    }
+                    from types import SimpleNamespace as _SN
+                    return _SN(
+                        id=stream_id,
+                        object="chat.completion.chunk",
+                        created=int(time.time()),
+                        model=mid,
+                        choices=[_SN(index=0, delta=_SN(role="assistant", content=delta_text), finish_reason=None)],
+                    )
                 gen = self._drive_streaming_session(
                     timeout_seconds=_effective_timeout(timeout), model=model, prompt_text=prompt_text,
                 )
@@ -439,20 +489,22 @@ class WarmACPClient:
                 text = final_holder.get("final_text") or ""
                 tool_calls, cleaned_text = _extract_tool_calls_from_text(text)
                 if tool_calls:
-                    yield {
-                        "id": stream_id,
-                        "object": "chat.completion.chunk",
-                        "created": int(time.time()),
-                        "model": mid,
-                        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tool_calls}, "finish_reason": None}],
-                    }
-                yield {
-                    "id": stream_id,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": mid,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                }
+                    from types import SimpleNamespace as _SN
+                    yield _SN(
+                        id=stream_id,
+                        object="chat.completion.chunk",
+                        created=int(time.time()),
+                        model=mid,
+                        choices=[_SN(index=0, delta=_SN(role="assistant", tool_calls=tool_calls), finish_reason=None)],
+                    )
+                from types import SimpleNamespace as _SN
+                yield _SN(
+                    id=stream_id,
+                    object="chat.completion.chunk",
+                    created=int(time.time()),
+                    model=mid,
+                    choices=[_SN(index=0, delta=_SN(), finish_reason="stop")],
+                )
 
             return _stream_facade()
         text, reasoning = self._drive_session(
@@ -560,6 +612,8 @@ def _format_messages_as_prompt(messages: list[dict[str, Any]], *, model: str | N
 class MistralVibeACPProfile(ProviderProfile):
     """Mistral Vibe ACP — warm external process over stdio, no REST models endpoint."""
 
+    supports_streaming = True
+
     def create_client(self, **client_kwargs: Any) -> Any:
         _dbg_log("create_client called kwargs=%s" % sorted(client_kwargs))
         try:
@@ -610,6 +664,7 @@ mistral_vibe_acp = MistralVibeACPProfile(
     display_name="Mistral Vibe ACP",
     description="Mistral Vibe harness over ACP — bills the Vibe allowance, not API credit",
     auth_type="external_process",
+    supports_streaming=True,
     process_command=_COMMAND,
     process_args=_ARGS,
     fallback_models=_FALLBACK_MODELS,

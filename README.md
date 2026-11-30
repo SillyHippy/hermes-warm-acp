@@ -62,6 +62,38 @@ hermes chat --provider mistral-vibe-acp -m mistral-vibe-acp/mistral-large-4-0 -q
 
 Expected: `ACP_FIX_OK`.
 
+## No-output stall guard (v1.1.0)
+
+The warm driver waits on a whole-request deadline only. When Hermes passes no per-call timeout, `agent.acp_client._DEFAULT_TIMEOUT_SECONDS` (900 s) is the ceiling, so a harness process that is **alive but silent** is indistinguishable from a slow turn. Observed on 2026-11-30 (session `20261130_051451_fdac08ba`, `mistral-vibe-acp/zai-glm-5-3`): the ACP request carried 620,331 prompt characters (~155 K tokens), the first text landed at 51 s, the model then went 131 s without a single event, and the seat produced nothing at all until the operator typed `/stop` — 15 minutes of dead air in total.
+
+v1.1.0 adds an idle guard to the `session/prompt` wait:
+
+- **Any** server→client message counts as liveness: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `usage_update`, permission and fs requests.
+- No event for the idle window ⇒ `WarmACPIdleTimeout` (a distinct `TimeoutError` subclass). The worker is **recycled** (SIGTERM + dropped from the pool), never handed to the next request, and the error is *not* treated as a key fault, so pool rotation is unaffected.
+- Window: `HERMES_ACP_STREAM_IDLE_TIMEOUT` seconds, else 300 s (clamped to 30–900 when unset). 300 s is ~2.3× the largest legitimate inter-event gap measured on a real multi-tool turn (131 s).
+- Triggered failures surface as `Warm ACP idle timeout: no event from the vibe-acp harness for Ns during session/prompt (model=…). The worker was silent, not slow, so it was recycled; retry or fall back.`
+
+Measured with the shipped code (zo, 2026-11-30):
+
+| case | result |
+|---|---|
+| normal two-tool turn (default 300 s) | answered, 14.5 s, first text 11.6 s |
+| `sleep 60` tool call, window forced to 12 s | `WarmACPIdleTimeout` at 18.4 s, worker recycled |
+| next turn on a fresh client after the guard fired | answered `NEXT_TURN_OK` in 5.2 s |
+| stub slot that never answers, window 2 s | guard at 2.7 s, `terminate()` called, slot dropped, not poisonous |
+
+Test it (no gateway restart needed — plugin code hot-reloads):
+
+```bash
+HERMES_ACP_STREAM_IDLE_TIMEOUT=12 /usr/local/lib/hermes-agent/venv/bin/python3 test_acp_idle_guard_live.py
+```
+
+**Trade-off:** a single harness tool call that is silent for longer than the window is aborted (that is the point). Raise `HERMES_ACP_STREAM_IDLE_TIMEOUT` on boxes where long silent tool calls are normal.
+
+**Rollback:** restore `model-providers/mistral-vibe-acp/__init__.py` from the previous revision (`git checkout 884e236 -- model-providers/mistral-vibe-acp/__init__.py`) and copy it over `~/.hermes/plugins/model-providers/mistral-vibe-acp/__init__.py`. No config or gateway change is involved.
+
+v1.1.0 also brings this repository in line with the shipped box copy: stream chunks are `types.SimpleNamespace` objects (a dict chunk makes the gateway raise `'dict' object has no attribute 'choices'` → `Streaming failed before delivery` → fallback on both attempts), and the profile registers `supports_streaming=True`.
+
 ## Repository layout
 
 - `model-providers/mistral-vibe-acp/__init__.py` — Hermes provider, warm client, image-path bridge, and stderr capture
