@@ -104,6 +104,43 @@ def _is_poisonous(error_text: str) -> bool:
     return any(marker in error_text for marker in _POISON_MARKERS)
 
 
+def _conversation_key() -> str:
+    """This turn's chat identity. ContextVar only — never the shared process env."""
+    try:
+        from gateway.session_context import bound_session_env
+        platform = bound_session_env("HERMES_SESSION_PLATFORM")
+        chat = bound_session_env("HERMES_SESSION_CHAT_ID")
+        thread = bound_session_env("HERMES_SESSION_THREAD_ID")
+        if chat or thread:
+            return "chat|" + "|".join((platform, chat, thread))
+        sid = bound_session_env("HERMES_SESSION_ID")
+        if sid:
+            return "session|" + sid
+    except Exception:
+        pass
+    return ""
+
+
+def _history_fingerprint(messages: list[dict[str, Any]], model: str) -> str:
+    import hashlib
+    payload = json.dumps({"model": model, "messages": messages}, sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _permission_result(params: dict[str, Any]) -> dict[str, Any]:
+    """Current ACP schema: allow is ``selected`` + optionId, never the bare tag ``allowed``."""
+    from agent.acp_client import _acp_permission_outcome
+    if _acp_permission_outcome(params) == "cancelled":
+        return {"outcome": {"outcome": "cancelled"}}
+    options = params.get("options") or []
+    option_id = "allow_once"
+    for opt in options:
+        if isinstance(opt, dict) and str(opt.get("kind") or "") == "allow_once":
+            option_id = str(opt.get("optionId") or opt.get("option_id") or option_id)
+            break
+    return {"outcome": {"outcome": "selected", "optionId": option_id}}
+
+
 class _WarmSlot:
     """One live rotator(+vibe-acp) process with process-lifetime IO plumbing."""
 
@@ -239,6 +276,7 @@ class WarmACPClient:
     def _drive_session(
         self, *, timeout_seconds: float, model: str | None = None, prompt_text: str | None = None,
         allow_file_requests: bool = True, discovery: bool = False, on_chunk=None,
+        session_key: str = "", turn_messages: list[dict[str, Any]] | None = None,
     ) -> tuple[Any, ...]:
         """Run one turn on a warm proc, reusing the ACP session for the same Hermes thread.
 
@@ -315,24 +353,33 @@ class WarmACPClient:
             if not slot.initialized:
                 _request("initialize", _INITIALIZE_PARAMS)
                 slot.initialized = True
-            session_key = str(os.environ.get("HERMES_SESSION_ID") or "").strip()
+            session_key = str(session_key or "").strip()
+            requested_model = str(model or "").strip()
+            if "/" in requested_model:
+                requested_model = requested_model.split("/", 1)[1]
+            prefix = None
+            if turn_messages and len(turn_messages) >= 2 and isinstance(turn_messages[-1], dict) and isinstance(turn_messages[-2], dict):
+                if turn_messages[-1].get("role") == "user" and turn_messages[-2].get("role") == "assistant":
+                    prefix = turn_messages[:-2]
             held = slot.sessions.get(session_key) if session_key else None
-            if held is None:
-                session = _request("session/new", {"cwd": tpl._acp_cwd, "mcpServers": []}) or {}
-            else:
+            reuse = bool(
+                held and held.get("model") == requested_model and prefix is not None
+                and held.get("fingerprint") == _history_fingerprint(prefix, requested_model)
+            )
+            if reuse:
                 session = held["session"]
+                prompt_source = [turn_messages[-1]]
+            else:
+                if session_key:
+                    slot.sessions.pop(session_key, None)
+                session = _request("session/new", {"cwd": tpl._acp_cwd, "mcpServers": []}) or {}
+                prompt_source = list(turn_messages or [])
             session_id = str(session.get("sessionId") or "").strip()
             if not session_id:
                 raise RuntimeError("Warm ACP did not return a sessionId.")
             if discovery:
                 return _session_model_ids(session, tpl.model_entry_disabled)
-            # model selection: identical semantics to base (degrade to default)
-            requested_model = str(model or "").strip()
-            # Hermes passes full ids like "mistral-vibe-acp/zai-glm-5-3"; the harness
-            # advertises bare ids. Strip the provider prefix before matching.
-            if "/" in requested_model:
-                requested_model = requested_model.split("/", 1)[1]
-            if held is None and requested_model and requested_model != tpl.placeholder_model:
+            if not reuse and requested_model and requested_model != tpl.placeholder_model:
                 try:
                     selection = _model_selection_request(
                         session, requested_model, placeholder=tpl.placeholder_model, disabled=tpl.model_entry_disabled
@@ -344,15 +391,18 @@ class WarmACPClient:
                 except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
                     logger.warning("%s model selection for %r failed; continuing with the session default: %s",
                                    tpl.label, requested_model, exc)
+            if prompt_text is None:
+                prompt_text = _format_messages_as_prompt(prompt_source, model=requested_model)
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text or ""}]}
-            try:
-                _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
-                         idle_guard=_idle_guard_seconds())
-            finally:
-                if session_key and not discovery:
-                    slot.sessions[session_key] = {"session": session, "model": requested_model}
+            _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
+                     idle_guard=_idle_guard_seconds())
+            if session_key and turn_messages is not None:
+                slot.sessions[session_key] = {
+                    "session": session, "model": requested_model,
+                    "fingerprint": _history_fingerprint(turn_messages, requested_model),
+                }
             return "".join(text_parts), "".join(reasoning_parts)
         except (RuntimeError, TimeoutError, OSError) as exc:
             # An idle-timeout worker is silent mid-turn: recycle it (never hand a
@@ -369,6 +419,11 @@ class WarmACPClient:
         When ``on_chunk`` is set, live agent_message_chunk text is ALSO forwarded
         to the callback as it lands (real streaming), in addition to the normal
         buffering."""
+        if isinstance(msg, dict) and msg.get("method") == "session/request_permission" and process.stdin is not None:
+            from agent.acp_client import _jsonrpc_result
+            process.stdin.write(json.dumps(_jsonrpc_result(msg.get("id"), _permission_result(msg.get("params") or {}))) + "\n")
+            process.stdin.flush()
+            return True
         if on_chunk is not None and isinstance(msg, dict) and msg.get("method") == "session/update":
             update = (msg.get("params") or {}).get("update") or {}
             if str(update.get("sessionUpdate") or "") == "agent_message_chunk":
@@ -392,7 +447,8 @@ class WarmACPClient:
         return self._tpl_cache
 
     def _drive_streaming_session(self, *, timeout_seconds: float, model: str | None = None,
-                                 prompt_text: str | None = None) -> tuple[str, str]:
+                                 prompt_text: str | None = None, session_key: str = "",
+                                 turn_messages: list[dict[str, Any]] | None = None) -> tuple[str, str]:
         """Same turn as _drive_session, but yields live chunk callbacks through a
         blocking queue so the gateway's stream consumer sees text as it lands."""
         result_holder: dict[str, Any] = {}
@@ -405,7 +461,7 @@ class WarmACPClient:
             try:
                 text, reasoning = self._drive_session(
                     timeout_seconds=timeout_seconds, model=model, prompt_text=prompt_text,
-                    on_chunk=_on_chunk,
+                    on_chunk=_on_chunk, session_key=session_key, turn_messages=turn_messages,
                 )
                 result_holder["final"] = (text, reasoning)
             except BaseException as exc:  # surface every failure shape to the consumer
@@ -458,12 +514,8 @@ class WarmACPClient:
         from agent.acp_client import _effective_timeout, _extract_tool_calls_from_text, _completion_to_stream_chunks
 
         messages = messages or []
-        session_key = str(os.environ.get("HERMES_SESSION_ID") or "").strip()
-        slot = next((item for item in self._slots if item.sessions.get(session_key)), None) if session_key else None
-        held = slot.sessions.get(session_key) if slot else None
-        latest = messages[-1] if held and messages else None
-        prompt_messages = [latest] if isinstance(latest, dict) and latest.get("role") == "user" else messages
-        prompt_text = _format_messages_as_prompt(prompt_messages, model=model)
+        session_key = _conversation_key()
+        prompt_text = None
         if stream:
             # Streaming facade: consume the live-chunk generator and yield
             # OpenAI-style stream chunks (this function itself returns an iterator).
@@ -482,6 +534,7 @@ class WarmACPClient:
                     )
                 gen = self._drive_streaming_session(
                     timeout_seconds=_effective_timeout(timeout), model=model, prompt_text=prompt_text,
+                    session_key=session_key, turn_messages=messages,
                 )
                 for piece in gen:
                     if isinstance(piece, str) and piece:
@@ -511,6 +564,7 @@ class WarmACPClient:
             return _stream_facade()
         text, reasoning = self._drive_session(
             timeout_seconds=_effective_timeout(timeout), model=model, prompt_text=prompt_text,
+            session_key=session_key, turn_messages=messages,
         )
         tool_calls, cleaned_text = _extract_tool_calls_from_text(text)
         from types import SimpleNamespace
