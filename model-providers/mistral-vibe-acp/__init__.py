@@ -113,6 +113,8 @@ class _WarmSlot:
         self.request_ids = iter(range(1, 1 << 62))
         self.initialized = False
         self.busy = False
+        # One ACP session per Hermes thread, kept open so later turns send only the new message.
+        self.sessions: dict[str, dict[str, Any]] = {}
         self.last_used = time.monotonic()
 
         def _decode(line: str) -> dict[str, Any]:
@@ -238,7 +240,7 @@ class WarmACPClient:
         self, *, timeout_seconds: float, model: str | None = None, prompt_text: str | None = None,
         allow_file_requests: bool = True, discovery: bool = False, on_chunk=None,
     ) -> tuple[Any, ...]:
-        """Run one ACP session on a warm proc: new session → model → prompt → close.
+        """Run one turn on a warm proc, reusing the ACP session for the same Hermes thread.
 
         ``on_chunk``: optional callback invoked with each live agent text chunk
         (str) as it arrives over session/update — implements real streaming.
@@ -313,7 +315,12 @@ class WarmACPClient:
             if not slot.initialized:
                 _request("initialize", _INITIALIZE_PARAMS)
                 slot.initialized = True
-            session = _request("session/new", {"cwd": tpl._acp_cwd, "mcpServers": []}) or {}
+            session_key = str(os.environ.get("HERMES_SESSION_ID") or "").strip()
+            held = slot.sessions.get(session_key) if session_key else None
+            if held is None:
+                session = _request("session/new", {"cwd": tpl._acp_cwd, "mcpServers": []}) or {}
+            else:
+                session = held["session"]
             session_id = str(session.get("sessionId") or "").strip()
             if not session_id:
                 raise RuntimeError("Warm ACP did not return a sessionId.")
@@ -325,7 +332,7 @@ class WarmACPClient:
             # advertises bare ids. Strip the provider prefix before matching.
             if "/" in requested_model:
                 requested_model = requested_model.split("/", 1)[1]
-            if requested_model and requested_model != tpl.placeholder_model:
+            if held is None and requested_model and requested_model != tpl.placeholder_model:
                 try:
                     selection = _model_selection_request(
                         session, requested_model, placeholder=tpl.placeholder_model, disabled=tpl.model_entry_disabled
@@ -344,18 +351,8 @@ class WarmACPClient:
                 _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
                          idle_guard=_idle_guard_seconds())
             finally:
-                # reap the ACP session so the harness does not accumulate them
-                with contextlib.suppress(Exception):
-                    for method in ("session/cancel", "session/close"):
-                        try:
-                            body = {"sessionId": session_id} if method == "session/close" else {"sessionId": session_id}
-                            proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": next(request_ids), "method": method, "params": body}) + "\n")
-                            proc.stdin.flush()
-                            # don't wait for the response: fire and forget; a close reply
-                            # may arrive interleaved and be ignored by the id mismatch
-                            break  # only send the close request, not cancel
-                        except OSError:
-                            break
+                if session_key and not discovery:
+                    slot.sessions[session_key] = {"session": session, "model": requested_model}
             return "".join(text_parts), "".join(reasoning_parts)
         except (RuntimeError, TimeoutError, OSError) as exc:
             # An idle-timeout worker is silent mid-turn: recycle it (never hand a
@@ -461,7 +458,12 @@ class WarmACPClient:
         from agent.acp_client import _effective_timeout, _extract_tool_calls_from_text, _completion_to_stream_chunks
 
         messages = messages or []
-        prompt_text = _format_messages_as_prompt(messages, model=model)
+        session_key = str(os.environ.get("HERMES_SESSION_ID") or "").strip()
+        slot = next((item for item in self._slots if item.sessions.get(session_key)), None) if session_key else None
+        held = slot.sessions.get(session_key) if slot else None
+        latest = messages[-1] if held and messages else None
+        prompt_messages = [latest] if isinstance(latest, dict) and latest.get("role") == "user" else messages
+        prompt_text = _format_messages_as_prompt(prompt_messages, model=model)
         if stream:
             # Streaming facade: consume the live-chunk generator and yield
             # OpenAI-style stream chunks (this function itself returns an iterator).
