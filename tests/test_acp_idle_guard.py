@@ -86,7 +86,20 @@ slot.busy = False
 slot.initialized = True
 # initialize is skipped (initialized=True); seed ONLY the session/new reply (id=1).
 # session/prompt then takes id=2 and stays silent -> the idle guard must fire.
-slot.inbox.put({"jsonrpc": "2.0", "id": 1, "result": {"sessionId": "stub-session"}})
+#
+# The reply must ALSO advertise the requested model: since the strict live-only
+# catalog landed, _drive_session confirms the selection against the session's own
+# configOptions before it sends a prompt, and an unadvertised model is refused
+# (VibeSelectionError) instead of being sent blind. That makes this dead test a
+# real check that the hermes_cli.vibe_acp_catalog dependency is installed.
+STUB_MODEL = "stub-model"
+slot.inbox.put({"jsonrpc": "2.0", "id": 1, "result": {
+    "sessionId": "stub-session",
+    "configOptions": [{
+        "id": "model", "currentValue": STUB_MODEL, "name": "Model",
+        "options": [{"value": STUB_MODEL, "name": STUB_MODEL}],
+    }],
+}})
 client._slots = [slot]
 client._template = lambda: _FakeTemplate()
 client._tpl_cache = client._template()
@@ -95,7 +108,7 @@ window = mod._idle_guard_seconds()
 t0 = time.monotonic()
 raised = None
 try:
-    client._drive_session(timeout_seconds=60, model=None, prompt_text="SILENT_TURN")
+    client._drive_session(timeout_seconds=60, model=STUB_MODEL, prompt_text="SILENT_TURN")
 except Exception as exc:  # noqa: BLE001 - the type IS the assertion
     raised = exc
 elapsed = time.monotonic() - t0

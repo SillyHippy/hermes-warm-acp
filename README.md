@@ -1,40 +1,63 @@
 # Hermes Mistral Vibe ACP
 
-Complete Hermes provider for Mistral Vibe ACP, including the warm ACP session client and Vibe-key rotator.
+Hermes provider for Mistral's `vibe-acp` harness: a warm (keep-alive) ACP client,
+a Vibe-pool key rotator, and the core-side patches that make a live-only model
+picker honest. One Mistral-specific package, not a generic ACP framework.
 
-This is one Mistral-specific package. It is not a generic ACP framework.
+Why ACP: as of the December 2026 billing cycle Mistral rebuckets third-party
+API-key calls onto the API allowance, while "Mistral harnesses via ACP with
+third-party tools" stay on the Vibe allowance. `vibe-acp` is the Mistral harness,
+so this path bills the Vibe pool.
 
-## What it does
+## Contents and file hashes
 
-Hermes talks to Mistral's `vibe-acp` harness over ACP. The provider keeps one warm harness process, opens a fresh ACP session for each turn, and rotates across the `mistral-vibe` credential pool when a key hits auth, billing, or capacity failure.
+| path | sha256 | what it is |
+|---|---|---|
+| `model-providers/mistral-vibe-acp/__init__.py` | `d334cf1eda9ae596d5dce8a05aa07ca3b8b671924059a3e4c2d6bfe3acd8ee0f` | provider profile, `WarmACPClient`, image bridge, keepalive facade |
+| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.4.1` |
+| `scripts/vibe_acp_rotator.py` | `e1c5988e4adfa8b51e684c539fb0e43834a20e42246d5f669233767eb2756372` | pool-key selector, `vibe-acp` launcher, request fast-fail |
+| `core/hermes_cli/vibe_acp_catalog.py` | `909ce38bceaabf404f03d598e0bd72f90e8de105a2b71e235878fbca03cb103e` | **required core dependency** (authenticated catalog + confirmed selection) |
+| `patches/94-vibe-acp-strict-*.patch` | — | six core patches, see below |
+| `install.sh` | — | idempotent installer: core dependency first, then plugin, then verify |
+| `tests/test_vibe_acp_plugin.py` | — | 27 dead checks (keepalive, isolation, reuse, invalidation, strict catalog) |
+| `tests/test_acp_idle_guard.py` | — | dead idle-guard check (silent-but-alive worker recycled) |
+| `tests/test_acp_idle_guard_live.py` | — | optional live harness check, **bills Vibe calls** |
 
-Measured cold handshake overhead is about 4.8–5.0 seconds:
+`mistral_vibe_acp_provider.py` and `vibe_acp_rotator.py` at the repo root are
+byte-identical compatibility copies of the two Python files above.
 
-- process spawn: about 2 ms
-- `initialize`: about 2,400 ms
-- `session/new`: about 1,800 ms cold, about 1,300 ms warm
-- model select: about 600 ms
-
-The warm client pays `initialize` once per process. Later turns pay `session/new`, model select, and model time.
-
-## Install
-
-Install the harness:
+## Install (one command)
 
 ```bash
-uv tool install --python 3.14 mistral-vibe
+sudo ./install.sh            # core dependency + patches + plugin + rotator + verify
+./install.sh --check         # report only, change nothing
+./install.sh --no-core       # files only, when the core already carries 94-*
 ```
 
-Copy these paths onto the Hermes box:
+The plugin imports `hermes_cli.vibe_acp_catalog` **at call time**, so the core
+dependency is installed *before* the plugin file is replaced. Copying the plugin
+alone onto a box without that module breaks the picker and every prompt with
+`ImportError`. `install.sh` also probes for an interpreter that can actually
+import the Hermes tree — `$PYTHON` and the venv are not trustworthy on every box.
 
-- `model-providers/mistral-vibe-acp/` to `~/.hermes/plugins/model-providers/mistral-vibe-acp/`
-- `scripts/vibe_acp_rotator.py` to `~/.hermes/scripts/vibe_acp_rotator.py`
+Manual equivalent:
 
-The plugin command is pinned to the Hermes venv interpreter because the rotator imports Hermes' credential pool and `ruamel.yaml`. If that interpreter path differs on another box, change `_COMMAND` in `model-providers/mistral-vibe-acp/__init__.py` to the interpreter that can import `ruamel`.
+```bash
+uv tool install --python 3.14 mistral-vibe          # provides vibe-acp
+cp core/hermes_cli/vibe_acp_catalog.py  /usr/local/lib/hermes-agent/hermes_cli/
+cp model-providers/mistral-vibe-acp/*   ~/.hermes/plugins/model-providers/mistral-vibe-acp/
+cp scripts/vibe_acp_rotator.py          ~/.hermes/scripts/
+hermes auth add mistral-vibe                        # one or more Vibe pool keys
+```
 
-Add the Vibe pool keys with `hermes auth add`, under provider `mistral-vibe`.
+The plugin spawns the rotator through `_COMMAND` (pinned to
+`/usr/local/lib/hermes-agent/venv/bin/python3`), because the rotator imports the
+credential pool and `ruamel.yaml`. On a box whose interpreter path differs, change
+`_COMMAND` to the interpreter that can import `ruamel`.
 
-Add this provider block:
+Provider config block (config values are read live; a plugin-directory edit is
+picked up by the provider-plugin stamp, **core** `94-*` patches load only at
+gateway boot):
 
 ```yaml
 providers:
@@ -54,82 +77,106 @@ providers:
       - mistral-vibe-acp/deepseek-v4-1-flash-1017
 ```
 
+## What the provider does
+
+- **Warm harness, one process.** `initialize` is paid once per worker; later turns
+  pay `session/new` + model select + model time. Measured cold handshake was
+  ~4.8–5.0 s (spawn ~2 ms, `initialize` ~2.4 s, `session/new` ~1.3–1.8 s, model
+  select ~0.6 s).
+- **Continuation-first.** One ACP session per Hermes thread; a follow-up turn
+  sends only the new user message. Fresh sessions are the *fallback*, not the
+  default: any prompt-level failure drops the thread's cached session so the retry
+  opens a fresh one instead of stacking on a dead `sessionId`.
+- **Six warm lanes** (`pool_size=6`), acquired conversation-affinely so one chat
+  never splits across two workers. Each streamed turn owns its result holder in
+  the call frame — a holder on `self` is clobbered once the pool is shared.
+- **Alive-keepalive.** While a turn is in flight and the worker process is alive,
+  the stream yields an empty-delta chunk every ~20 s. A harness that is thinking
+  or compacting is alive, not dead; without these the gateway's stale clock kills
+  mid-work. The sentinel never reaches visible text.
+- **Idle guard.** Any server→client message resets the timer; silence past
+  `HERMES_ACP_STREAM_IDLE_TIMEOUT` (default 300 s) raises `WarmACPIdleTimeout`,
+  recycles the worker, and does **not** bench the key.
+- **Fast-fail rotator.** On worker death or replacement mid-request the rotator
+  answers every pending JSON-RPC id with an explicit error, so a dead worker costs
+  ~2 s instead of the full stale window. Rotation is failure-driven only
+  (401/402/429); a plain worker death never benches a key.
+- **Native vision.** The CLI reads images from files, so image parts are saved to
+  disk and referenced by absolute path; the model views them with its own vision.
+
+## Core patches (`patches/94-*`)
+
+| patch | file | effect |
+|---|---|---|
+| `adapter` | `plugins/platforms/discord/adapter.py` | refresh failure shows a retry message instead of an empty model select |
+| `model_switch_providers` | `hermes_cli/model_switch_providers.py` | this row's models come from the live catalog only; failure keeps the row visible and labelled |
+| `vibe_acp_catalog` | `hermes_cli/vibe_acp_catalog.py` | **new module**: account-scoped catalog + `confirm()` selection gate |
+| `turn_api_error` | `agent/turn_api_error.py` | a rejected selection ends the turn with `/model` guidance |
+| `slash_commands_status` | `gateway/slash_commands_status.py` | `/status` names the served model, or says the saved selection is unavailable |
+| `run_turn_persistence` | `gateway/run_turn_persistence.py` | a failed ACP selection never earns a model footer |
+
+The catalog module resolves the account's key once, caches the advertised IDs for
+60 s per key, and `confirm()` refuses to send a prompt unless the requested ID is
+advertised and the harness acknowledges it (`currentValue`).
+
 ## Verify
 
-```bash
-hermes chat --provider mistral-vibe-acp -m mistral-vibe-acp/mistral-large-4-0 -q 'Reply with exactly: ACP_FIX_OK' -Q
-```
-
-Expected: `ACP_FIX_OK`.
-
-## No-output stall guard (v1.1.0)
-
-The warm driver waits on a whole-request deadline only. When Hermes passes no per-call timeout, `agent.acp_client._DEFAULT_TIMEOUT_SECONDS` (900 s) is the ceiling, so a harness process that is **alive but silent** is indistinguishable from a slow turn. Observed on 2026-11-30 (session `20261130_051451_fdac08ba`, `mistral-vibe-acp/zai-glm-5-3`): the ACP request carried 620,331 prompt characters (~155 K tokens), the first text landed at 51 s, the model then went 131 s without a single event, and the seat produced nothing at all until the operator typed `/stop` — 15 minutes of dead air in total.
-
-v1.1.0 adds an idle guard to the `session/prompt` wait:
-
-- **Any** server→client message counts as liveness: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`, `usage_update`, permission and fs requests.
-- No event for the idle window ⇒ `WarmACPIdleTimeout` (a distinct `TimeoutError` subclass). The worker is **recycled** (SIGTERM + dropped from the pool), never handed to the next request, and the error is *not* treated as a key fault, so pool rotation is unaffected.
-- Window: `HERMES_ACP_STREAM_IDLE_TIMEOUT` seconds, else 300 s (clamped to 30–900 when unset). 300 s is ~2.3× the largest legitimate inter-event gap measured on a real multi-tool turn (131 s).
-- Triggered failures surface as `Warm ACP idle timeout: no event from the vibe-acp harness for Ns during session/prompt (model=…). The worker was silent, not slow, so it was recycled; retry or fall back.`
-
-Measured with the shipped code (zo, 2026-11-30):
-
-| case | result |
-|---|---|
-| normal two-tool turn (default 300 s) | answered, 14.5 s, first text 11.6 s |
-| `sleep 60` tool call, window forced to 12 s | `WarmACPIdleTimeout` at 18.4 s, worker recycled |
-| next turn on a fresh client after the guard fired | answered `NEXT_TURN_OK` in 5.2 s |
-| stub slot that never answers, window 2 s | guard at 2.7 s, `terminate()` called, slot dropped, not poisonous |
-
-Test it (no gateway restart needed — plugin code hot-reloads):
+Dead checks (no network, no billing):
 
 ```bash
-HERMES_ACP_STREAM_IDLE_TIMEOUT=12 /usr/local/lib/hermes-agent/venv/bin/python3 test_acp_idle_guard_live.py
+python3 tests/test_vibe_acp_plugin.py model-providers/mistral-vibe-acp/__init__.py
+HERMES_ACP_STREAM_IDLE_TIMEOUT=2 python3 tests/test_acp_idle_guard.py model-providers/mistral-vibe-acp/__init__.py
 ```
 
-**Trade-off:** a single harness tool call that is silent for longer than the window is aborted (that is the point). Raise `HERMES_ACP_STREAM_IDLE_TIMEOUT` on boxes where long silent tool calls are normal.
+Expected: `27 passed, 0 failed` and `RESULT: ALL PASS`.
 
-**Rollback:** restore `model-providers/mistral-vibe-acp/__init__.py` from the previous revision (`git checkout 884e236 -- model-providers/mistral-vibe-acp/__init__.py`) and copy it over `~/.hermes/plugins/model-providers/mistral-vibe-acp/__init__.py`. No config or gateway change is involved.
+One live turn on a box with pool keys (bills a single tiny Vibe call):
 
-v1.1.0 also brings this repository in line with the shipped box copy: stream chunks are `types.SimpleNamespace` objects (a dict chunk makes the gateway raise `'dict' object has no attribute 'choices'` → `Streaming failed before delivery` → fallback on both attempts), and the profile registers `supports_streaming=True`.
+```bash
+hermes chat --provider mistral-vibe-acp -m mistral-vibe-acp/zai-glm-5-3 \
+  -q 'Reply with exactly: HERMES_VIBE_OK' -Q
+```
 
-## Repository layout
+Expected: `HERMES_VIBE_OK`.
 
-- `model-providers/mistral-vibe-acp/__init__.py` — Hermes provider, warm client, image-path bridge, and stderr capture
-- `model-providers/mistral-vibe-acp/plugin.yaml` — plugin manifest
-- `scripts/vibe_acp_rotator.py` — pool-key selector and `vibe-acp` launcher
-- `mistral_vibe_acp_provider.py` and `vibe_acp_rotator.py` — compatibility copies of the same two Python files
+## Verification history (what was actually run)
+
+- 2026-12-06, source box with `__init__.py` `d334cf1e…`: `tests/test_vibe_acp_plugin.py`
+  → 27/27; `tests/test_acp_idle_guard.py` → ALL PASS; live one-shot →
+  `HERMES_VIBE_OK`; `install.sh` re-run on an already-installed box → identical
+  files, verify green.
+- Same suite against the previous plugin (`97f33f5d…`) → 24/27. The three failures
+  are the call-frame holder check and both concurrent-stream isolation checks, i.e.
+  the suite reproduces the bug the current file fixes.
+- 2026-11-30 idle-guard measurements that set the 300 s window still apply: a
+  normal two-tool turn answered in 14.5 s (first text 11.6 s); a `sleep 60` tool
+  call with the window forced to 12 s raised the guard at 18.4 s and recycled the
+  worker; the next turn answered in 5.2 s.
+- Earlier cold/warm figures (2026-11-23/24): cold turn 8.4–13.2 s, warm turns 2.6,
+  4.2, 4.8 s, SIGKILL recovery 10.5 s, warm `list_models` 0.9–1.3 s.
+- Not verified in this repository: a full Discord turn on a gateway that has
+  booted the `94-*` core patches. Those patches load at boot, so that check needs
+  an operator-authorized restart and is not claimed here.
 
 ## Warm-session rules
 
-- Keep the harness process warm.
-- Start a fresh ACP session for every turn.
-- Do not reuse one ACP session across turns unless prompt formatting also changes. Resending a full transcript into a session that already holds it duplicates history.
-- A bad key cannot be swapped inside a live process. Kill that slot and respawn with the next pool key.
-- Keep child stderr. The warm slot used to discard it, which hid the real exit reason.
+- Keep the harness process warm; keep child stderr (discarding it hides the real
+  exit reason).
+- Reuse one ACP session per Hermes thread (continuation-first) and drop it only
+  after a failed prompt.
+- A bad key cannot be swapped inside a live process: tear the slot down and respawn
+  through the rotator with the next pool key.
+- Stream chunks must be `types.SimpleNamespace` objects — a dict chunk raises
+  `'dict' object has no attribute 'choices'`, which the gateway reports as
+  `Streaming failed before delivery` and then falls back on both attempts.
 
-## Interpreter failure
-
-If the gateway runs Python 3.14 but the Hermes venv is Python 3.11, spawning the rotator with plain `python3` can fail before `initialize`:
-
-```text
-ModuleNotFoundError: No module named 'ruamel'
-```
-
-The shipped plugin avoids that by using:
+## Repository layout
 
 ```text
-/usr/local/lib/hermes-agent/venv/bin/python3
+core/hermes_cli/vibe_acp_catalog.py      required core dependency
+model-providers/mistral-vibe-acp/        plugin (__init__.py, plugin.yaml)
+scripts/vibe_acp_rotator.py              rotator
+patches/94-vibe-acp-strict-*.patch       core integration patches
+tests/                                   dead suites + optional live suite
+install.sh                               dependency-aware installer
 ```
-
-## Verified
-
-On 2026-11-24, a live Discord turn on `mistral-vibe-acp/mistral-large-4-0` completed on the ACP provider itself: one API call, `finish_reason=stop`, no fallback.
-
-Earlier measurements from 2026-11-23:
-
-- cold turn: 8.4–13.2 seconds
-- warm turns: 2.6, 4.2, and 4.8 seconds
-- SIGKILL recovery: 10.5 seconds
-- warm `list_models`: 0.9–1.3 seconds

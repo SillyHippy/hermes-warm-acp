@@ -1,0 +1,20 @@
+# marker: 'failure_reason': 'vibe_selection_refused'
+# paths: agent/turn_api_error.py
+diff --git a/agent/turn_api_error.py b/agent/turn_api_error.py
+--- a/agent/turn_api_error.py
++++ b/agent/turn_api_error.py
+@@ -80,6 +80,14 @@
+         thinking_spinner = None
+     if agent.thinking_callback:
+         agent.thinking_callback("")
++
++    if str(getattr(agent, 'provider', '')).removeprefix('custom:') == 'mistral-vibe-acp' or str(getattr(agent, 'model', '')).startswith('mistral-vibe-acp/'):
++        from hermes_cli.vibe_acp_catalog import selection_error
++        refused = selection_error(api_error)
++        if refused is not None:
++            return _verdict('return', {'final_response': str(refused), 'messages': messages,
++                'api_calls': api_call_count, 'completed': False, 'failed': True, 'error': str(refused),
++                'failure_reason': 'vibe_selection_refused', 'failure_retryable': False})
+ 
+     _recovered, active_system_prompt = recover_before_classification(
+         agent, api_error, messages=messages, api_messages=api_messages, api_kwargs=api_kwargs,

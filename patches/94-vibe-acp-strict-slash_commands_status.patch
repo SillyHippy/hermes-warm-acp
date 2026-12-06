@@ -1,0 +1,23 @@
+# marker: saved selection unavailable. Choose another
+# paths: gateway/slash_commands_status.py
+diff --git a/gateway/slash_commands_status.py b/gateway/slash_commands_status.py
+--- a/gateway/slash_commands_status.py
++++ b/gateway/slash_commands_status.py
+@@ -347,7 +347,16 @@
+         lines += [t("gateway.status.created", timestamp=fields["created"]),
+                   t("gateway.status.last_activity", timestamp=fields["last_activity"])]
+         fallback = _fallback_suffix(status_agent, fields["model"])
+-        if fields["model"] and fields["provider"]:
++        if str(provider_name).removeprefix('custom:') == 'mistral-vibe-acp' or str(model_name).startswith('mistral-vibe-acp/'):
++            from hermes_cli.vibe_acp_catalog import catalog
++            available = await asyncio.to_thread(catalog)
++            if not available:
++                lines.append('Mistral Vibe ACP: couldn’t refresh the model list; served model unconfirmed.')
++            elif str(model_name).split('/')[-1] not in available:
++                lines.append('Mistral Vibe ACP: saved selection unavailable. Choose another with /model.')
++            else:
++                lines.append(f'Mistral Vibe ACP selection: `{model_name}`' + fallback)
++        elif fields["model"] and fields["provider"]:
+             lines.append(t("gateway.status.model_provider", model=fields["model"], provider=fields["provider"]) + fallback)
+         elif fields["model"]:
+             lines.append(t("gateway.status.model", model=fields["model"]) + fallback)

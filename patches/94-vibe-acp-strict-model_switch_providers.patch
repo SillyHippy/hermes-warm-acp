@@ -1,0 +1,31 @@
+# marker: VIBE_ACP_LIVE_ONLY
+# paths: hermes_cli/model_switch_providers.py
+diff --git a/hermes_cli/model_switch_providers.py b/hermes_cli/model_switch_providers.py
+--- a/hermes_cli/model_switch_providers.py
++++ b/hermes_cli/model_switch_providers.py
+@@ -1357,6 +1357,16 @@
+                 row["total_models"] = row.get("total_models", len(models)) + 1
+             break
+ 
++    # VIBE_ACP_LIVE_ONLY: replace static/cache/current-pin injection for this row only.
++    for row in results:
++        if str(row.get('slug', '')).removeprefix('custom:') == 'mistral-vibe-acp':
++            from hermes_cli.vibe_acp_catalog import catalog
++            ids = catalog()
++            row['models'] = ['mistral-vibe-acp/' + mid for mid in ids]
++            row['total_models'] = len(ids)
++            row['vibe_refresh_failed'] = not ids
++            if not ids:
++                row['name'] = 'Mistral Vibe ACP (couldn’t refresh)'
+     # Sort by Joseph's page-1 favorites, then model count.
+     return _sort_picker_rows(results)
+ 
+@@ -1477,7 +1487,7 @@
+             p["total_models"] = len(live_ids)
+ 
+         is_custom_endpoint = bool(p.get("is_user_defined")) and bool(p.get("api_url"))
+-        if p.get("models") or is_custom_endpoint:
++        if p.get("models") or is_custom_endpoint or p.get("vibe_refresh_failed"):
+             filtered.append(p)
+     from hermes_cli.models_validate import drop_unofferable_model_ids
+ 

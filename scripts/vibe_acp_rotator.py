@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """vibe-acp key rotator — one Vibe allowance key per ACP session.
 
@@ -12,6 +11,16 @@ pool (fill_first). This wrapper sits in front of vibe-acp:
      bench that key via the pool and retry the SAME session with the next key.
 
 Stdio is a transparent pipe either way, so Hermes' ACP client sees one process.
+
+VIBE_FASTFAIL (2026-12-05): a vibe-acp worker that dies or is replaced mid-request
+can never answer that request. Waiting on the silent pipe made Hermes sit out its
+full 150-300s stale/idle window per attempt (observed: multi-minute stalls on the
+big threads, with each retry rebuilding a session and resending the whole window).
+The rotator now tracks in-flight JSON-RPC ids; whenever a worker's output stream
+ends — death, swap, or rotation — it immediately answers every still-pending
+request with an explicit error, so the caller retries in under a second instead of
+hanging on dead air. Plain worker death (no billing/capacity pattern) never
+benches the key.
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ except Exception:
     pass
 
 
+import json
 import os
 import re
 import select
@@ -34,10 +44,15 @@ os.environ.setdefault("HERMES_HOME", "/root/.hermes")
 sys.path.insert(0, "/usr/local/lib/hermes-agent")
 
 POOL = "mistral-vibe"
-VIBE_ACP = os.path.expanduser("~/.local/bin/vibe-acp")
+VIBE_ACP = os.environ.get("VIBE_ACP") or os.path.expanduser("~/.local/bin/vibe-acp")
 MAX_ROTATIONS = 6
 # Mistral error codes: 2304 = vibe budget exhausted (402), 3505 = backend out of capacity (429).
 _FAIL = re.compile(r"billing_vibe_budget_exhausted|backend_out_of_capacity|\"code\":\s*\"?(2304|3505|401)\"?|HTTP 40[12]|status.?code.?(401|402|429)", re.I)
+# VIBE_FASTFAIL synthetic JSON-RPC error — explicit, non-poisonous (no billing/capacity
+# markers, so the warm client keeps its worker), tells the caller to retry fresh.
+_FASTFAIL_CODE = 45009
+_FASTFAIL_MSG = ("vibe-acp session was replaced mid-request; no response is possible - "
+                 "retry on a fresh session")
 
 
 def _pool():
@@ -65,15 +80,42 @@ def _bench(key: str, code: int) -> None:
         print(f"[vibe-rotator] bench failed: {exc}", file=sys.stderr)
 
 
-def _relay(src, dst, bucket: list[str] | None = None) -> None:
+def _relay(src, dst, bucket: list[str] | None = None, pending: set | None = None, inbound: bool = False) -> None:
+    """Transparent pipe. When ``pending`` is given, track in-flight JSON-RPC ids:
+    inbound requests register their id; outbound results/errors clear theirs."""
     try:
         for line in src:
+            if pending is not None:
+                try:
+                    msg = json.loads(line)
+                except Exception:
+                    msg = None
+                if isinstance(msg, dict) and msg.get("id") is not None:
+                    if inbound and msg.get("method"):
+                        pending.add(msg["id"])
+                    elif not inbound and ("result" in msg or "error" in msg):
+                        pending.discard(msg["id"])
             if bucket is not None:
                 bucket.append(line)
             dst.write(line)
             dst.flush()
     except Exception:
         pass
+
+
+def _fail_pending(pending: set, reason: str) -> None:
+    """VIBE_FASTFAIL: the worker behind these ids is gone — answer them NOW."""
+    for rid in list(pending):
+        try:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": rid,
+                                         "error": {"code": _FASTFAIL_CODE, "message": reason}}) + "\n")
+        except Exception:
+            pass
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    pending.clear()
 
 
 def _spawn(key: str) -> subprocess.Popen[str]:
@@ -96,26 +138,39 @@ def _spawn(key: str) -> subprocess.Popen[str]:
 def main() -> int:
     tried: set[str] = set()
     proc: subprocess.Popen[str] | None = None
+    pending: set = set()
     for _ in range(MAX_ROTATIONS):
         entry = _pick()
         if entry is None or entry.runtime_api_key in tried:
             print("[vibe-rotator] no live Vibe keys left in the pool", file=sys.stderr)
+            _fail_pending(pending, "no live Vibe keys remain in the pool")
             return 3
         key = entry.runtime_api_key
         tried.add(key)
         print(f"[vibe-rotator] using {entry.label or entry.id[:8]}", file=sys.stderr)
         proc = _spawn(key)
         stderr_lines: list[str] = []
-        threading.Thread(target=_relay, args=(sys.stdin, proc.stdin), daemon=True).start()
-        threading.Thread(target=_relay, args=(proc.stderr, sys.stderr, stderr_lines), daemon=True).start()
+        threading.Thread(target=_relay, args=(sys.stdin, proc.stdin),
+                         kwargs={"pending": pending, "inbound": True}, daemon=True).start()
+        threading.Thread(target=_relay, args=(proc.stderr, sys.stderr),
+                         kwargs={"bucket": stderr_lines}, daemon=True).start()
 
         failed_code: int | None = None
         assert proc.stdout is not None
         for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except Exception:
+                msg = None
+            if isinstance(msg, dict) and msg.get("id") is not None and ("result" in msg or "error" in msg):
+                pending.discard(msg["id"])
             if failed_code is None and _FAIL.search(line):
                 failed_code = 402 if "402" in line or "2304" in line else 429 if "429" in line or "3505" in line else 401
             sys.stdout.write(line)
             sys.stdout.flush()
+        # VIBE_FASTFAIL: this worker's stream is over. Anything still pending can never
+        # be answered by it — fail those requests now, before any replacement streams.
+        _fail_pending(pending, _FASTFAIL_MSG)
         proc.wait(timeout=30)
         if failed_code is None and proc.returncode not in (0, None):
             blob = "".join(stderr_lines)
@@ -126,6 +181,7 @@ def main() -> int:
         print(f"[vibe-rotator] key failed ({failed_code}); rotating", file=sys.stderr)
         _bench(key, failed_code)
         proc = None
+    _fail_pending(pending, _FASTFAIL_MSG)
     return proc.returncode if proc else 3
 
 

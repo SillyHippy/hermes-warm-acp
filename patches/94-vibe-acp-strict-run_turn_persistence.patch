@@ -1,0 +1,16 @@
+# marker: Failed ACP selections never earn
+# paths: gateway/run_turn_persistence.py
+diff --git a/gateway/run_turn_persistence.py b/gateway/run_turn_persistence.py
+--- a/gateway/run_turn_persistence.py
++++ b/gateway/run_turn_persistence.py
+@@ -282,6 +282,10 @@
+         if finite_turn_required() is True or not automatic_notices_allowed(source):
+             return ""
+         try:
++            vibe = (str(agent_result.get('provider', '')).removeprefix('custom:') == 'mistral-vibe-acp'
++                    or str(agent_result.get('model', '')).startswith('mistral-vibe-acp/'))
++            if vibe and (agent_result.get('failed') or agent_result.get('error') or not agent_result.get('completed', True)):
++                return ''  # Failed ACP selections never earn a model footer.
+             from gateway.runtime_footer import build_footer_line as _bfl
+             return _bfl(
+                 user_config=_load_gateway_config(),

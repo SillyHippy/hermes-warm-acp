@@ -1,0 +1,16 @@
+# marker: Couldn’t refresh Mistral Vibe ACP models.
+# paths: plugins/platforms/discord/adapter.py
+diff --git a/plugins/platforms/discord/adapter.py b/plugins/platforms/discord/adapter.py
+--- a/plugins/platforms/discord/adapter.py
++++ b/plugins/platforms/discord/adapter.py
+@@ -10,6 +10,10 @@
+             self._selected_provider = provider_slug
+             provider = next((p for p in self.providers if p["slug"] == provider_slug), None)
+             pname = provider.get("name", provider_slug) if provider else provider_slug
++            if provider and provider.get('vibe_refresh_failed'):
++                self._build_provider_select()
++                await self._edit(interaction, 'Couldn’t refresh Mistral Vibe ACP models. Reopen /model to retry or choose another provider.')
++                return
+             self._build_model_select(provider_slug)
+             # `shown` counts models actually rendered across the partitioned selects (≤ 75).
+             total = provider.get("total_models", 0) if provider else 0

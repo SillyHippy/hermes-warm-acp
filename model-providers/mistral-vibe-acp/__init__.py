@@ -89,15 +89,8 @@ def _prefixed(model: str) -> str:
     return f"mistral-vibe-acp/{model}"
 
 
-# Best-guess catalog for the picker before a live session advertises models.
-_FALLBACK_MODELS = (
-    _prefixed("zai-glm-5-3"),
-    _prefixed("zai-glm-5-3-flash"),
-    _prefixed("mistral-large-4-0"),
-    _prefixed("mistral-medium-latest"),
-    _prefixed("mistral-medium-3.5"),
-    _prefixed("deepseek-v4-1-flash-1017"),
-)
+# The ACP session is authoritative; never seed the picker with guessed IDs.
+_FALLBACK_MODELS = ()
 
 
 def _is_poisonous(error_text: str) -> bool:
@@ -139,6 +132,11 @@ def _permission_result(params: dict[str, Any]) -> dict[str, Any]:
             option_id = str(opt.get("optionId") or opt.get("option_id") or option_id)
             break
     return {"outcome": {"outcome": "selected", "optionId": option_id}}
+
+
+# Sentinel yielded by the streaming facade while the harness is alive but silent
+# (its own reasoning/compaction). Never part of the visible text.
+VIBE_KEEPALIVE = object()
 
 
 class _WarmSlot:
@@ -276,7 +274,7 @@ class WarmACPClient:
     def _drive_session(
         self, *, timeout_seconds: float, model: str | None = None, prompt_text: str | None = None,
         allow_file_requests: bool = True, discovery: bool = False, on_chunk=None,
-        session_key: str = "", turn_messages: list[dict[str, Any]] | None = None,
+        session_key: str = "", turn_messages: list[dict[str, Any]] | None = None, thinking=None,
     ) -> tuple[Any, ...]:
         """Run one turn on a warm proc, reusing the ACP session for the same Hermes thread.
 
@@ -365,7 +363,7 @@ class WarmACPClient:
             reuse = bool(
                 held and held.get("model") == requested_model and prefix is not None
                 and held.get("fingerprint") == _history_fingerprint(prefix, requested_model)
-            )
+            )  # VIBE_CONTINUATION_FIRST: same-session continuation is the default; VIBE_SESSION_INVALIDATION below drops to a fresh session only after a failed prompt.
             if reuse:
                 session = held["session"]
                 prompt_source = [turn_messages[-1]]
@@ -379,25 +377,31 @@ class WarmACPClient:
                 raise RuntimeError("Warm ACP did not return a sessionId.")
             if discovery:
                 return _session_model_ids(session, tpl.model_entry_disabled)
-            if not reuse and requested_model and requested_model != tpl.placeholder_model:
-                try:
-                    selection = _model_selection_request(
-                        session, requested_model, placeholder=tpl.placeholder_model, disabled=tpl.model_entry_disabled
-                    )
-                    if selection is not None:
-                        _request(*selection)
-                    else:
-                        logger.warning("%s does not offer model %r; using the session default.", tpl.label, requested_model)
-                except (RuntimeError, TimeoutError, OSError, TypeError, AttributeError) as exc:
-                    logger.warning("%s model selection for %r failed; continuing with the session default: %s",
-                                   tpl.label, requested_model, exc)
+            if not reuse:
+                from hermes_cli.vibe_acp_catalog import confirm
+                confirm(session, requested_model, _request)
+            if thinking is not None:
+                if thinking not in {"low", "high", "max"} and requested_model == "zai-glm-5-3":
+                    raise ValueError("GLM 5.3 Vibe reasoning: choose low, high, or max")
+                ack = _request("session/set_config_option", {"sessionId": session_id, "configId": "thinking", "value": thinking}) or {}
+                if not any(o.get("id") == "thinking" and o.get("currentValue") == thinking for o in ack.get("configOptions", [])):
+                    raise ValueError("Vibe did not confirm requested thinking level: " + str(thinking))
+                _dbg_log("Vibe confirmed thinking=%s reuse=%s" % (thinking, reuse))
             if prompt_text is None:
                 prompt_text = _format_messages_as_prompt(prompt_source, model=requested_model)
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text or ""}]}
-            _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
-                     idle_guard=_idle_guard_seconds())
+            try:
+                _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
+                         idle_guard=_idle_guard_seconds())
+            except Exception:
+                # VIBE_SESSION_INVALIDATION: any prompt-level failure means the worker behind
+                # this cached session may have been replaced; drop the cache entry so the retry
+                # opens a fresh session instead of stacking failures on a dead sessionId.
+                if session_key:
+                    slot.sessions.pop(session_key, None)
+                raise
             if session_key and turn_messages is not None:
                 slot.sessions[session_key] = {
                     "session": session, "model": requested_model,
@@ -448,40 +452,58 @@ class WarmACPClient:
 
     def _drive_streaming_session(self, *, timeout_seconds: float, model: str | None = None,
                                  prompt_text: str | None = None, session_key: str = "",
-                                 turn_messages: list[dict[str, Any]] | None = None) -> tuple[str, str]:
+                                 turn_messages: list[dict[str, Any]] | None = None, thinking=None,
+                                 state: dict[str, Any] | None = None) -> tuple[str, str]:
         """Same turn as _drive_session, but yields live chunk callbacks through a
-        blocking queue so the gateway's stream consumer sees text as it lands."""
-        result_holder: dict[str, Any] = {}
+        blocking queue so the gateway's stream consumer sees text as it lands.
+
+        ``state`` is the CALLER's result holder. The pool is shared, so two
+        concurrent streamed turns must never share one holder: an attribute on
+        ``self`` would be clobbered by whichever turn wrote last, and the other
+        turn would finish with the wrong text and tool calls.
+        """
+        result_holder: dict[str, Any] = state if state is not None else {}
         result_evt = threading.Event()
 
         def _on_chunk(chunk: str) -> None:
             result_holder.setdefault("chunks", []).append((time.monotonic(), chunk))
 
         def _work() -> None:
+            result_holder["proc_alive"] = True
             try:
                 text, reasoning = self._drive_session(
                     timeout_seconds=timeout_seconds, model=model, prompt_text=prompt_text,
-                    on_chunk=_on_chunk, session_key=session_key, turn_messages=turn_messages,
+                    on_chunk=_on_chunk, session_key=session_key, turn_messages=turn_messages, thinking=thinking,
                 )
                 result_holder["final"] = (text, reasoning)
             except BaseException as exc:  # surface every failure shape to the consumer
                 result_holder["error"] = exc
             finally:
+                result_holder["proc_alive"] = False
                 result_evt.set()
 
         worker = threading.Thread(target=_work, daemon=True)
-        self._stream_state = result_holder
         worker.start()
 
         # Emit chunks as they land (backed by a small poll loop); the outer
         # generator yields each live chunk, then the final assembled text.
+        # VIBE_ALIVE_KEEPALIVE: while the turn is in flight and the worker process is
+        # ALIVE, yield the KEEPALIVE sentinel every ~20s. The harness goes silent for
+        # minutes during its own reasoning/compaction (alive, not dead); without these,
+        # the gateway's stream stale-kill cannot tell alive-silent from a dead pipe and
+        # kills mid-work, invalidating the session and forcing a full-history resend.
         emitted = 0
+        last_keepalive = time.monotonic()
         while not result_evt.is_set():
             chunks_now = result_holder.get("chunks") or []
             while emitted < len(chunks_now):
                 _, chunk_text = chunks_now[emitted]
                 emitted += 1
                 yield chunk_text
+            proc_alive = result_holder.get("proc_alive", True)
+            if proc_alive and time.monotonic() - last_keepalive >= 20.0:
+                last_keepalive = time.monotonic()
+                yield VIBE_KEEPALIVE
             time.sleep(0.05)
         # drain any remaining chunks recorded before the event
         chunks_now = result_holder.get("chunks") or []
@@ -514,17 +536,21 @@ class WarmACPClient:
         from agent.acp_client import _effective_timeout, _extract_tool_calls_from_text, _completion_to_stream_chunks
 
         messages = messages or []
+        thinking = __.get("reasoning_effort") or (__.get("extra_body") or {}).get("vibe_thinking")
         session_key = _conversation_key()
         prompt_text = None
         if stream:
             # Streaming facade: consume the live-chunk generator and yield
             # OpenAI-style stream chunks (this function itself returns an iterator).
             def _stream_facade():
+                from types import SimpleNamespace as _SN
                 mid = model or self.placeholder_model
                 emitted = 0
                 stream_id = f"chatcmpl-acp-{time.time_ns()}"
+                # This turn's own holder: the pool is shared across concurrent turns.
+                state: dict[str, Any] = {}
+
                 def _chunk(delta_text: str):
-                    from types import SimpleNamespace as _SN
                     return _SN(
                         id=stream_id,
                         object="chat.completion.chunk",
@@ -534,17 +560,26 @@ class WarmACPClient:
                     )
                 gen = self._drive_streaming_session(
                     timeout_seconds=_effective_timeout(timeout), model=model, prompt_text=prompt_text,
-                    session_key=session_key, turn_messages=messages,
+                    session_key=session_key, turn_messages=messages, thinking=thinking, state=state,
                 )
                 for piece in gen:
+                    if piece is VIBE_KEEPALIVE:
+                        # Alive-but-silent keepalive: an EMPTY delta resets the gateway's
+                        # stale clock without displaying anything.
+                        yield _SN(
+                            id=stream_id,
+                            object="chat.completion.chunk",
+                            created=int(time.time()),
+                            model=mid,
+                            choices=[_SN(index=0, delta=_SN(role="assistant", content=""), finish_reason=None)],
+                        )
+                        continue
                     if isinstance(piece, str) and piece:
                         yield _chunk(piece)
                     emitted += 1
-                final_holder = getattr(self, "_stream_state", None) or {}
-                text = final_holder.get("final_text") or ""
+                text = state.get("final_text") or ""
                 tool_calls, cleaned_text = _extract_tool_calls_from_text(text)
                 if tool_calls:
-                    from types import SimpleNamespace as _SN
                     yield _SN(
                         id=stream_id,
                         object="chat.completion.chunk",
@@ -552,7 +587,6 @@ class WarmACPClient:
                         model=mid,
                         choices=[_SN(index=0, delta=_SN(role="assistant", tool_calls=tool_calls), finish_reason=None)],
                     )
-                from types import SimpleNamespace as _SN
                 yield _SN(
                     id=stream_id,
                     object="chat.completion.chunk",
@@ -564,7 +598,7 @@ class WarmACPClient:
             return _stream_facade()
         text, reasoning = self._drive_session(
             timeout_seconds=_effective_timeout(timeout), model=model, prompt_text=prompt_text,
-            session_key=session_key, turn_messages=messages,
+            session_key=session_key, turn_messages=messages, thinking=thinking,
         )
         tool_calls, cleaned_text = _extract_tool_calls_from_text(text)
         from types import SimpleNamespace
@@ -670,6 +704,13 @@ class MistralVibeACPProfile(ProviderProfile):
 
     supports_streaming = True
 
+    def build_extra_body(self, **kwargs):
+        body = dict(super().build_extra_body(**kwargs) or {})
+        config = kwargs.get("reasoning_config") or {}
+        if isinstance(config, dict) and config.get("enabled") is not False and config.get("effort"):
+            body["vibe_thinking"] = config["effort"]
+        return body
+
     def create_client(self, **client_kwargs: Any) -> Any:
         _dbg_log("create_client called kwargs=%s" % sorted(client_kwargs))
         try:
@@ -689,7 +730,7 @@ class MistralVibeACPProfile(ProviderProfile):
         client = WarmACPClient(
             command=_COMMAND,
             args=list(_ARGS),
-            pool_size=1,
+            pool_size=6,  # VIBE_POOL_SIZE: 6 warm lanes so a recycled worker never strands a chat.
             api_key=kwargs.get("api_key") or "mistral-vibe-acp",
             base_url=kwargs.get("base_url") or "acp://mistral-vibe-acp",
         )
@@ -704,11 +745,8 @@ class MistralVibeACPProfile(ProviderProfile):
         self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 30.0
     ) -> list[str] | None:
         """Models the harness advertises from the warm process."""
-        try:
-            client = self.create_client(api_key=api_key, base_url=base_url)
-            return client.list_models(timeout_seconds=timeout) or None
-        except Exception:
-            return None
+        from hermes_cli.vibe_acp_catalog import catalog
+        return [_prefixed(mid) for mid in catalog(timeout=timeout)]
 
 
 mistral_vibe_acp = MistralVibeACPProfile(
