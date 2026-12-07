@@ -120,6 +120,9 @@ def _fail_pending(pending: set, reason: str) -> None:
 
 def _spawn(key: str) -> subprocess.Popen[str]:
     env = dict(os.environ)
+    # The gateway's Python packages shadow the harness's own ACP SDK.
+    # Isolate only the Vibe child; the rotator still uses Hermes' environment.
+    env.pop("PYTHONPATH", None)
     env["MISTRAL_API_KEY"] = key
     env["HOME"] = os.path.expanduser("~")
     return subprocess.Popen(
