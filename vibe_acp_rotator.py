@@ -54,6 +54,32 @@ _FASTFAIL_CODE = 45009
 _FASTFAIL_MSG = ("vibe-acp session was replaced mid-request; no response is possible - "
                  "retry on a fresh session")
 
+# Vibe 3.2.x reports an exhausted allowance as code -31001 with data.reason
+# "usage_limit" ("You're out of Vibe allowance.") instead of the raw HTTP 402
+# text the legacy regex matched (verified 2026-12-09: 3.1.4 -> -32603 raw 402
+# text, 3.2.2 -> -31001 usage_limit; the old _FAIL missed the latter, so a spent
+# key was never benched and never rotated). classify_failure() reads ONLY real
+# JSON-RPC error objects, so session/update prose that merely mentions
+# "HTTP 402" can never bench a healthy key (the old raw-line regex could).
+_USAGE_LIMIT = re.compile(r'out of vibe allowance|"reason"\s*:\s*"usage_limit"', re.I)
+
+
+def classify_failure(msg: object, line: str) -> "int | None":
+    """Failure code for a real ACP error object, else None (transient/unknown).
+
+    402 = definitive key/allowance fault (bench + rotate), 429 = capacity,
+    401 = auth. Returns None for anything else, including rate limits.
+    """
+    err = msg.get("error") if isinstance(msg, dict) else None
+    if not isinstance(err, dict):
+        return None
+    data = err.get("data")
+    if (isinstance(data, dict) and data.get("reason") == "usage_limit") or _USAGE_LIMIT.search(str(err.get("message") or "")):
+        return 402
+    if _FAIL.search(line):
+        return 402 if "402" in line or "2304" in line else 429 if "429" in line or "3505" in line else 401
+    return None
+
 
 def _pool():
     from agent.credential_pool import load_pool
@@ -159,6 +185,7 @@ def main() -> int:
                          kwargs={"bucket": stderr_lines}, daemon=True).start()
 
         failed_code: int | None = None
+        benched = False
         assert proc.stdout is not None
         for line in proc.stdout:
             try:
@@ -167,14 +194,35 @@ def main() -> int:
                 msg = None
             if isinstance(msg, dict) and msg.get("id") is not None and ("result" in msg or "error" in msg):
                 pending.discard(msg["id"])
-            if failed_code is None and _FAIL.search(line):
-                failed_code = 402 if "402" in line or "2304" in line else 429 if "429" in line or "3505" in line else 401
+            if failed_code is None:
+                failed_code = classify_failure(msg, line)
+                if failed_code is not None:
+                    # VIBE_USAGE_LIMIT_BENCH_FIRST: bench BEFORE forwarding the
+                    # error line — the gateway may kill this rotator the moment
+                    # the error lands on stdout, which would otherwise skip
+                    # rotation bookkeeping and strand the pool on a dead key.
+                    print(f"[vibe-rotator] key failed ({failed_code}); rotating", file=sys.stderr, flush=True)
+                    _bench(key, failed_code)
+                    benched = True
             sys.stdout.write(line)
             sys.stdout.flush()
+            if benched:
+                # This worker's key is dead: end its stream now instead of
+                # serving further requests on it. Remaining pending ids are
+                # failed below; the outer loop respawns on the next pool key.
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                break
         # VIBE_FASTFAIL: this worker's stream is over. Anything still pending can never
         # be answered by it — fail those requests now, before any replacement streams.
         _fail_pending(pending, _FASTFAIL_MSG)
         proc.wait(timeout=30)
+        if benched:
+            # Already benched and logged mid-stream; rotate to the next key.
+            proc = None
+            continue
         if failed_code is None and proc.returncode not in (0, None):
             blob = "".join(stderr_lines)
             if _FAIL.search(blob):

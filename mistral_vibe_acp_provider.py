@@ -170,6 +170,91 @@ class _WarmSlot:
         threading.Thread(target=_pump, args=(proc.stderr, lambda line: self.stderr_lines.append(line)), daemon=True).start()
 
 
+
+_POOLS_LOCK = threading.RLock()
+_VIBE_WARM_POOLS: "dict[tuple, _SharedWarmPool]" = {}
+_DETACH_GRACE_ENV = "VIBE_WARM_DETACH_GRACE"
+_DETACH_GRACE_DEFAULT = 600.0
+
+
+class _SharedWarmPool:
+    """Process-wide warm-lane state shared by every WarmACPClient handle.
+
+    VIBE_WARM_POOLS (2026-12-06): the gateway news a WarmACPClient per provider
+    pickup and close()s the handle after turns, so per-client state churned away
+    the thread's warm seat (fresh ACP session + full-history resend). All
+    handles attach to ONE pool keyed by (command, args); close() only DETACHES,
+    and the last detach starts an idle reaper (VIBE_WARM_DETACH_GRACE seconds,
+    default 600) instead of killing live workers while a thread may still be open.
+    """
+
+    def __init__(self, key, pool_size) -> None:
+        self.key = key
+        self.lock = threading.RLock()
+        self.slots: list = []
+        self.active_processes: set = set()
+        self.pool_size = max(1, int(pool_size))
+        self.refcount = 0
+        self.reaper = None
+
+
+def _attach_shared_pool(key, pool_size) -> "_SharedWarmPool":
+    with _POOLS_LOCK:
+        pool = _VIBE_WARM_POOLS.get(key)
+        if pool is None:
+            pool = _SharedWarmPool(key, pool_size)
+            _VIBE_WARM_POOLS[key] = pool
+        else:
+            pool.pool_size = max(pool.pool_size, int(pool_size))
+        pool.refcount += 1
+        if pool.reaper is not None:
+            pool.reaper.cancel()
+            pool.reaper = None
+        return pool
+
+
+def _terminate_shared_proc(pool: "_SharedWarmPool", proc) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=2)
+    except Exception:
+        with contextlib.suppress(Exception):
+            proc.kill()
+    with contextlib.suppress(KeyError):
+        pool.active_processes.discard(proc)
+
+
+def _reap_shared_pool(pool: "_SharedWarmPool") -> None:
+    with _POOLS_LOCK:
+        if pool.refcount > 0:
+            return
+        if _VIBE_WARM_POOLS.get(pool.key) is pool:
+            _VIBE_WARM_POOLS.pop(pool.key, None)
+        with pool.lock:
+            for slot in list(pool.slots):
+                _terminate_shared_proc(pool, slot.proc)
+            pool.slots.clear()
+            pool.active_processes.clear()
+
+
+def _detach_shared_pool(pool: "_SharedWarmPool") -> None:
+    with _POOLS_LOCK:
+        pool.refcount = max(0, pool.refcount - 1)
+        if pool.refcount > 0 or pool.reaper is not None:
+            return
+        try:
+            grace = float(os.environ.get(_DETACH_GRACE_ENV, "") or _DETACH_GRACE_DEFAULT)
+        except Exception:
+            grace = _DETACH_GRACE_DEFAULT
+        if grace <= 0:
+            _reap_shared_pool(pool)
+            return
+        t = threading.Timer(grace, _reap_shared_pool, args=(pool,))
+        t.daemon = True
+        t.start()
+        pool.reaper = t
+
+
 class WarmACPClient:
     """OpenAI-shaped facade over a keep-warm ACP process for one provider.
 
@@ -182,11 +267,14 @@ class WarmACPClient:
         self._template_kwargs: dict[str, Any] = dict(client_kwargs)
         self._template_kwargs["command"] = command
         self._template_kwargs["args"] = list(args)
-        self._pool_size = max(1, int(pool_size))
-        self._lock = threading.RLock()
-        self._slots: list[_WarmSlot] = []
+        # VIBE_WARM_POOLS: attach to the process-wide shared pool so the thread's
+        # warm seat (workers + cached ACP sessions) survives client churn.
+        self._pool = _attach_shared_pool((str(command), tuple(args)), pool_size)
+        self._lock = self._pool.lock
+        self._slots = self._pool.slots
+        self._active_processes = self._pool.active_processes
+        self._pool_size = self._pool.pool_size
         self.is_closed = False
-        self._active_processes: set = set()
         self._make_chat_facade()
         self._spawn_count = 0
 
@@ -212,6 +300,8 @@ class WarmACPClient:
 
     # -- slot pool ---------------------------------------------------------
     def _acquire_slot(self) -> _WarmSlot:
+        if getattr(self, "is_closed", False):
+            raise RuntimeError("Warm ACP client handle is closed; create a new handle")
         with self._lock:
             for slot in self._slots:
                 if not slot.busy:
@@ -621,11 +711,13 @@ class WarmACPClient:
         return list(result or [])
 
     def close(self) -> None:
-        with self._lock:
-            for slot in list(self._slots):
-                self._drop_slot_locked(slot)
-            self._active_processes.clear()
-            self.is_closed = True
+        # VIBE_WARM_POOLS: detach only — live workers stay warm for the grace
+        # window so the next client pickup on an open thread reuses the same ACP
+        # session. True teardown happens in the idle reaper once no handle remains.
+        if getattr(self, "is_closed", False):
+            return
+        self.is_closed = True
+        _detach_shared_pool(self._pool)
 
 
 _VIBE_IMAGE_DIR = "/root/.hermes/cache/scratch/vibe_acp_images"

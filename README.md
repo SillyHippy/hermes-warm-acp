@@ -13,13 +13,14 @@ so this path bills the Vibe pool.
 
 | path | sha256 | what it is |
 |---|---|---|
-| `model-providers/mistral-vibe-acp/__init__.py` | `d334cf1eda9ae596d5dce8a05aa07ca3b8b671924059a3e4c2d6bfe3acd8ee0f` | provider profile, `WarmACPClient`, image bridge, keepalive facade |
+| `model-providers/mistral-vibe-acp/__init__.py` | `67e7fd035dba1aeda1608850bc050579050c1fc49c070f6ba1e895c1939f19dd` | provider profile, `WarmACPClient`, image bridge, keepalive facade |
 | `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.4.1` |
-| `scripts/vibe_acp_rotator.py` | `e1c5988e4adfa8b51e684c539fb0e43834a20e42246d5f669233767eb2756372` | pool-key selector, `vibe-acp` launcher, request fast-fail |
+| `scripts/vibe_acp_rotator.py` | `0a58ca8ac79dac552a431dfaf50d3becc9145f4edbf30b32577d500d4702de5a` | pool-key selector, `vibe-acp` launcher, request fast-fail, Vibe 3.2.x `usage_limit` rotation (bench-before-forward) |
 | `core/hermes_cli/vibe_acp_catalog.py` | `909ce38bceaabf404f03d598e0bd72f90e8de105a2b71e235878fbca03cb103e` | **required core dependency** (authenticated catalog + confirmed selection) |
 | `patches/94-vibe-acp-strict-*.patch` | — | six core patches, see below |
 | `install.sh` | — | idempotent installer: core dependency first, then plugin, then verify |
 | `tests/test_vibe_acp_plugin.py` | — | 27 dead checks (keepalive, isolation, reuse, invalidation, strict catalog) |
+| `tests/test_rotator_usage_limit.py` | — | dead checks: Vibe 3.2.x `usage_limit` classification + bench-before-forward e2e (fake worker, no keys) |
 | `tests/test_acp_idle_guard.py` | — | dead idle-guard check (silent-but-alive worker recycled) |
 | `tests/test_acp_idle_guard_live.py` | — | optional live harness check, **bills Vibe calls** |
 
