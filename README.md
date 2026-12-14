@@ -18,6 +18,8 @@ so this path bills the Vibe pool.
 | `scripts/vibe_acp_rotator.py` | `0a58ca8ac79dac552a431dfaf50d3becc9145f4edbf30b32577d500d4702de5a` | pool-key selector, `vibe-acp` launcher, request fast-fail, Vibe 3.2.x `usage_limit` rotation (bench-before-forward) |
 | `core/hermes_cli/vibe_acp_catalog.py` | `909ce38bceaabf404f03d598e0bd72f90e8de105a2b71e235878fbca03cb103e` | **required core dependency** (authenticated catalog + confirmed selection) |
 | `patches/94-vibe-acp-strict-*.patch` | — | six core patches, see below |
+| `patches/95-named-acp-route.patch` | `8b7628ac7ba5e49179e83abfa3c00bd008941623806d6a2ceaa1cf8e6b28d16f` | named-route fix: resolves a named ACP picker entry to the external-process runtime on every surface (see below) |
+| `tests/test_acp_route_parity.py` | — | 2 dead checks x 8 surfaces: `mistral-vibe-acp` and `custom:mistral-vibe-acp` must both resolve to the ACP process runtime, never bare HTTP `custom` |
 | `install.sh` | — | idempotent installer: core dependency first, then plugin, then verify |
 | `tests/test_vibe_acp_plugin.py` | — | 27 dead checks (keepalive, isolation, reuse, invalidation, strict catalog) |
 | `tests/test_rotator_usage_limit.py` | — | dead checks: Vibe 3.2.x `usage_limit` classification + bench-before-forward e2e (fake worker, no keys) |
@@ -120,6 +122,75 @@ The catalog module resolves the account's key once, caches the advertised IDs fo
 60 s per key, and `confirm()` refuses to send a prompt unless the requested ID is
 advertised and the harness acknowledges it (`currentValue`).
 
+## Named ACP route (`patches/95-named-acp-route.patch`)
+
+**Symptom.** One surface (Discord) completes turns on the ACP provider while
+another (desktop/mobile, any non-Discord session) dies in ~4 ms with
+`APIConnectionError` and silently falls back: the session row holds
+`provider: custom` + `base_url: acp://mistral-vibe-acp`, and Hermes builds an
+HTTP client against an `acp://` URL — which is not HTTP. The plugin is never
+entered.
+
+**Root cause.** The provider profile is registered with
+`auth_type: external_process`, and the resolver has an external-process
+dispatch (`_resolve_external_process_runtime`) — but only for provider
+identities it recognizes as registered external-process providers. A session
+whose route was recorded as the generic `custom` (bare, without the
+`custom:mistral-vibe-acp` identity) never reaches that dispatch:
+`_resolve_named_custom_runtime` returns a plain HTTP `custom` runtime first,
+with `base_url` carried straight from the frozen route.
+
+**Fix — exactly this, and nothing broader.** Inside
+`_resolve_named_custom_runtime` (`hermes_cli/runtime_provider_custom.py`),
+after the entry's `base_url` is resolved and before any credential work: when
+the base URL is an ACP scheme (`acp://` or `acp+tcp://`), the requested name is
+not bare `custom`, and the registered provider profile behind that name is an
+`external_process` profile whose `base_url` equals the entry's base URL —
+return the external-process runtime (`_resolve_external_process_runtime`), and
+raise if its launch endpoint differs from the selected route. Never infer a
+process from an arbitrary URL or a model ID: the registered
+(name, `external_process`, same-URL) triple is required, so a misconfigured
+`acp://` entry that no plugin registered still resolves as plain HTTP and
+fails loudly instead of launching something.
+
+**Implementation order that was verified to work:**
+
+1. Apply the patch. It carries the standard header contract
+   (`# marker: ACP_NAMED_PROCESS_ROUTE`, `# paths:`), so on a live box it goes in
+   `~/.hermes/local-patches/95-named-acp-route.patch` and
+   `apply-local-patches.sh` reapplies it after every Hermes update
+   (marker-present = skip; failed apply rolls the file back; never blocks boot).
+   On a fresh box, `install.sh` now applies `patches/9[45]-*.patch` in order.
+2. Verify the code without restarting:
+   `grep -c ACP_NAMED_PROCESS_ROUTE <tree>/hermes_cli/runtime_provider_custom.py`
+   → `1`, then `python3 -m py_compile` the file.
+3. Run the parity test against the installed tree:
+   `tests/test_acp_route_parity.py` asserts both picker spellings
+   (`mistral-vibe-acp` and `custom:mistral-vibe-acp`), both launch paths
+   (with and without an explicit `base_url`), and both resolution surfaces
+   (session `route_runtime` and plain `resolve_runtime_provider`) return the
+   external-process runtime — and that HTTP providers are untouched.
+4. Restart the gateway (operator-authorized): the resolver loads at boot, so a
+   running gateway keeps the old code until it restarts. New provider plugins
+   also register at boot only.
+5. Verify from the surface that was broken, not just the one that worked:
+   the live canary is
+   `hermes -z 'Reply with exactly: VIBE_ROUTE_OK' -m mistral-vibe-acp/zai-glm-5-3 --provider mistral-vibe-acp`.
+   Expected: `VIBE_ROUTE_OK`. Then confirm the session's own turn log shows
+   `client created from provider profile ... WarmACPClient` for the failing
+   surface. A first canary right after a gateway restart can fail with
+   "does not offer zai-glm-5-3 on this account" (fresh worker's key selection);
+   retry once on a fresh session before diagnosing deeper.
+
+**Fleet rollout (2026-12-14):** applied and verified on all three boxes —
+Zo main (gateway restarted; live GLM 5.3 turn through the previously-broken
+desktop session), VPS jls-nj-01 (gateway restarted; live `VIBE_ROUTE_OK`
+canary), InstaBox clone (machine resumed; live `VIBE_ROUTE_OK` canary; machine
+suspended back). 403 existing regression tests + the 8-surface parity test
+passed before any restart. Rollback: restore
+`hermes_cli/runtime_provider_custom.py` from the pre-change backup and remove
+the patch from `local-patches/` (next boot reverts the route).
+
 ## Verify
 
 Dead checks (no network, no billing):
@@ -127,6 +198,8 @@ Dead checks (no network, no billing):
 ```bash
 python3 tests/test_vibe_acp_plugin.py model-providers/mistral-vibe-acp/__init__.py
 HERMES_ACP_STREAM_IDLE_TIMEOUT=2 python3 tests/test_acp_idle_guard.py model-providers/mistral-vibe-acp/__init__.py
+python3 tests/test_acp_route_parity.py   # run from the INSTALLED Hermes tree:
+#   cd <hermes tree> && PYTHONPATH=$PWD <tree>/venv/bin/python3 <repo>/tests/test_acp_route_parity.py
 ```
 
 Expected: `27 passed, 0 failed` and `RESULT: ALL PASS`.
@@ -141,6 +214,14 @@ hermes chat --provider mistral-vibe-acp -m mistral-vibe-acp/zai-glm-5-3 \
 Expected: `HERMES_VIBE_OK`.
 
 ## Verification history (what was actually run)
+
+- 2026-12-14, named-route rollout: `95-named-acp-route.patch` applied on Zo main,
+  VPS jls-nj-01 and the InstaBox clone (all at Hermes `0d114645`). Before any
+  restart: 403 gateway/runtime-provider regression tests + the 8-surface parity
+  suite passed in an isolated tree. After each box's gateway restart (Insta:
+  machine resume): live canary returned `VIBE_ROUTE_OK`, and the previously
+  failing desktop session completed a real GLM 5.3 turn through
+  `WarmACPClient` with no `APIConnectionError` and no fallback.
 
 - 2026-12-06, source box with `__init__.py` `d334cf1e…`: `tests/test_vibe_acp_plugin.py`
   → 27/27; `tests/test_acp_idle_guard.py` → ALL PASS; live one-shot →
@@ -178,6 +259,7 @@ core/hermes_cli/vibe_acp_catalog.py      required core dependency
 model-providers/mistral-vibe-acp/        plugin (__init__.py, plugin.yaml)
 scripts/vibe_acp_rotator.py              rotator
 patches/94-vibe-acp-strict-*.patch       core integration patches
+patches/95-named-acp-route.patch         named ACP entry -> process runtime, all surfaces
 tests/                                   dead suites + optional live suite
 install.sh                               dependency-aware installer
 ```

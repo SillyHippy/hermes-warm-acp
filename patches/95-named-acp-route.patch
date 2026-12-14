@@ -1,0 +1,29 @@
+# marker: ACP_NAMED_PROCESS_ROUTE
+# paths: hermes_cli/runtime_provider_custom.py
+diff --git a/hermes_cli/runtime_provider_custom.py b/hermes_cli/runtime_provider_custom.py
+index aa79bc87d6eea92f6ee7386963f8bc738b2479fd..69402a9c6c96df3b9655055e00449bab853ec6fc 100644
+--- a/hermes_cli/runtime_provider_custom.py
++++ b/hermes_cli/runtime_provider_custom.py
+@@ -974,6 +974,22 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key:
+     base_url = ((explicit_base_url or "").strip() or custom_provider.get("base_url", "")).rstrip("/")
+     if not base_url:
+         return None
++    # ACP_NAMED_PROCESS_ROUTE: a named picker entry can describe an installed
++    # ACP plugin, not an OpenAI server. Both frozen sessions and ordinary
++    # resolution reach this point before external-process dispatch. Never infer
++    # a process from an arbitrary URL or a model ID; require the registered pair.
++    if base_url.startswith(("acp://", "acp+tcp://")) and requested_norm not in ("", "custom"):
++        from providers import get_provider_profile
++
++        profile = get_provider_profile(requested_norm)
++        if (getattr(profile, "auth_type", None) == "external_process"
++                and (getattr(profile, "base_url", "") or "").rstrip("/") == base_url
++                and (custom_provider.get("base_url") or "").rstrip("/") == base_url):
++            runtime = rp._resolve_external_process_runtime(profile.name, requested_provider)
++            if runtime["base_url"].rstrip("/") != base_url:
++                raise rp.AuthError("ACP launch endpoint differs from the selected route",
++                                   provider=profile.name, code="acp_route_mismatch")
++            return runtime
+     explicit_key = (explicit_api_key or "").strip()
+     # The credential pool is the profile's auth store (``hermes auth add``), not config: a frozen
+     # config snapshot still owes a pooled ``providers:`` entry its keys, or the turn ships the
