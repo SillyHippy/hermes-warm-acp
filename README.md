@@ -13,8 +13,8 @@ so this path bills the Vibe pool.
 
 | path | sha256 | what it is |
 |---|---|---|
-| `model-providers/mistral-vibe-acp/__init__.py` | `67e7fd035dba1aeda1608850bc050579050c1fc49c070f6ba1e895c1939f19dd` | provider profile, `WarmACPClient`, image bridge, keepalive facade |
-| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.4.1` |
+| `model-providers/mistral-vibe-acp/__init__.py` | `a6a3fe27c4fd16a15e1ad473c0f9c647d957755d09fdeac0e18ca615f6847273` | provider profile, `WarmACPClient`, image bridge, keepalive facade, setup silence guard |
+| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.4.2` |
 | `scripts/vibe_acp_rotator.py` | `0a58ca8ac79dac552a431dfaf50d3becc9145f4edbf30b32577d500d4702de5a` | pool-key selector, `vibe-acp` launcher, request fast-fail, Vibe 3.2.x `usage_limit` rotation (bench-before-forward) |
 | `core/hermes_cli/vibe_acp_catalog.py` | `909ce38bceaabf404f03d598e0bd72f90e8de105a2b71e235878fbca03cb103e` | **required core dependency** (authenticated catalog + confirmed selection) |
 | `patches/94-vibe-acp-strict-*.patch` | — | six core patches, see below |
@@ -24,6 +24,9 @@ so this path bills the Vibe pool.
 | `tests/test_vibe_acp_plugin.py` | — | 27 dead checks (keepalive, isolation, reuse, invalidation, strict catalog) |
 | `tests/test_rotator_usage_limit.py` | — | dead checks: Vibe 3.2.x `usage_limit` classification + bench-before-forward e2e (fake worker, no keys) |
 | `tests/test_acp_idle_guard.py` | — | dead idle-guard check (silent-but-alive worker recycled) |
+| `tests/test_vibe_setup_guard.py` | — | setup silence, bounded stdin write, custom timeout alias, blank heartbeat |
+| `patches/97-custom-provider-timeout-alias.patch` | — | `custom:<provider>` inherits the bare provider request and stale timeouts |
+| `patches/98-blank-stream-heartbeat.patch` | — | empty keepalive refreshes liveness and is not labeled a received reply |
 | `tests/test_acp_idle_guard_live.py` | — | optional live harness check, **bills Vibe calls** |
 
 `mistral_vibe_acp_provider.py` and `vibe_acp_rotator.py` at the repo root are
@@ -99,7 +102,10 @@ providers:
   mid-work. The sentinel never reaches visible text.
 - **Idle guard.** Any server→client message resets the timer; silence past
   `HERMES_ACP_STREAM_IDLE_TIMEOUT` (default 300 s) raises `WarmACPIdleTimeout`,
-  recycles the worker, and does **not** bench the key.
+  recycles the worker, and does **not** bench the key. The same window covers
+  `initialize`, `session/new`, and `session/set_config_option`. A stdin write
+  that does not return inside that window raises `WarmACPWriteTimeout` and
+  recycles the worker. The plugin log names the setup request that is waiting.
 - **Fast-fail rotator.** On worker death or replacement mid-request the rotator
   answers every pending JSON-RPC id with an explicit error, so a dead worker costs
   ~2 s instead of the full stale window. Rotation is failure-driven only
@@ -260,6 +266,8 @@ model-providers/mistral-vibe-acp/        plugin (__init__.py, plugin.yaml)
 scripts/vibe_acp_rotator.py              rotator
 patches/94-vibe-acp-strict-*.patch       core integration patches
 patches/95-named-acp-route.patch         named ACP entry -> process runtime, all surfaces
+patches/97-custom-provider-timeout-alias.patch  custom: provider timeout alias
+patches/98-blank-stream-heartbeat.patch  blank keepalive is not a received reply
 tests/                                   dead suites + optional live suite
 install.sh                               dependency-aware installer
 ```

@@ -68,7 +68,7 @@ patch_present() {
 
 apply_core_patches() {
   local p name marker paths
-  for p in "$SRC"/patches/9[45]-*.patch; do
+  for p in "$SRC"/patches/9[4578]-*.patch; do
     [ -f "$p" ] || continue
     name=$(basename "$p")
     if patch_present "$p"; then say "PRESENT $name"; continue; fi

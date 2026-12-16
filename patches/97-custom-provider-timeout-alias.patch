@@ -1,0 +1,66 @@
+# marker: CUSTOM_PROVIDER_TIMEOUT_ALIAS
+# paths: hermes_cli/timeouts.py
+--- a/hermes_cli/timeouts.py
++++ b/hermes_cli/timeouts.py
+@@ -9,6 +9,34 @@
+     return timeout if timeout > 0 else None
+ 
+ 
++def _provider_timeout_config(providers: object, provider_id: str) -> dict[str, object] | None:
++    """Return the provider block, falling back from ``custom:<id>`` to ``<id>``.
++
++    CUSTOM_PROVIDER_TIMEOUT_ALIAS: Discord pins use ``custom:mistral-vibe-acp``.
++    The timeout keys live on the bare provider row, so the prefixed name must
++    read that same block unless the prefixed row sets its own timeout.
++    """
++    if not isinstance(providers, dict):
++        return None
++    provider_config = providers.get(provider_id)
++    if isinstance(provider_config, dict):
++        return provider_config
++    if provider_id.startswith("custom:"):
++        bare = providers.get(provider_id.split(":", 1)[1])
++        if isinstance(bare, dict):
++            return bare
++    return None
++
++
++def _timeout_from_provider_config(provider_config: dict[str, object], model: str | None, model_key: str, provider_key: str) -> float | None:
++    model_config = _get_model_config(provider_config, model)
++    if model_config is not None:
++        timeout = _coerce_timeout(model_config.get(model_key))
++        if timeout is not None:
++            return timeout
++    return _coerce_timeout(provider_config.get(provider_key))
++
++
+ def _configured_timeout(provider_id: str, model: str | None, model_key: str, provider_key: str) -> float | None:
+     """Per-model ``providers.<id>.models.<model>.<model_key>`` wins over ``providers.<id>.<provider_key>``."""
+     if not provider_id:
+@@ -19,15 +47,18 @@
+     except Exception:
+         return None
+     providers = config.get("providers", {}) if isinstance(config, dict) else {}
+-    provider_config = providers.get(provider_id, {}) if isinstance(providers, dict) else {}
+-    if not isinstance(provider_config, dict):
++    provider_config = _provider_timeout_config(providers, provider_id)
++    if provider_config is None:
+         return None
+-    model_config = _get_model_config(provider_config, model)
+-    if model_config is not None:
+-        timeout = _coerce_timeout(model_config.get(model_key))
+-        if timeout is not None:
+-            return timeout
+-    return _coerce_timeout(provider_config.get(provider_key))
++    timeout = _timeout_from_provider_config(provider_config, model, model_key, provider_key)
++    if timeout is not None:
++        return timeout
++    # Prefixed row exists but carries no timeout: inherit the bare provider row.
++    if provider_id.startswith("custom:") and isinstance(providers, dict):
++        bare = providers.get(provider_id.split(":", 1)[1])
++        if isinstance(bare, dict) and bare is not provider_config:
++            return _timeout_from_provider_config(bare, model, model_key, provider_key)
++    return None
+ 
+ 
+ def get_provider_request_timeout(provider_id: str, model: str | None = None) -> float | None:

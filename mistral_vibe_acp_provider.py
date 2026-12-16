@@ -64,6 +64,8 @@ _IDLE_GUARD_ENV = "HERMES_ACP_STREAM_IDLE_TIMEOUT"
 _IDLE_GUARD_DEFAULT_SECONDS = 300.0
 # Bump when the guard's behaviour changes; also visible in plugin.yaml.
 _IDLE_GUARD_VERSION = "1.1.0"
+# VIBE_SETUP_IDLE_GUARD: setup requests use the same silence window as session/prompt,
+# and a stdin write that does not return is bounded before the silence check can start.
 
 
 class WarmACPIdleTimeout(TimeoutError):
@@ -72,6 +74,33 @@ class WarmACPIdleTimeout(TimeoutError):
     Distinct type so ``_drive_session`` can recycle the worker instead of
     returning a wedged child (mid-turn or mid-tool-call) to the slot pool.
     """
+
+
+class WarmACPWriteTimeout(TimeoutError):
+    """stdin write or flush did not return inside the bound."""
+
+
+def _write_stdin_bounded(proc, payload: str, timeout: float) -> None:
+    """Write one line to the Vibe process without blocking past ``timeout``."""
+    box: dict[str, BaseException] = {}
+
+    def _run() -> None:
+        try:
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+        except BaseException as exc:  # surface the write failure to the caller
+            box["exc"] = exc
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise WarmACPWriteTimeout(
+            "Timed out writing to the warm ACP process after %.0fs." % timeout
+        )
+    exc = box.get("exc")
+    if exc is not None:
+        raise exc
 
 
 def _idle_guard_seconds() -> float:
@@ -388,13 +417,25 @@ class WarmACPClient:
             def _request(method: str, params: dict[str, Any], *, text_parts=None, reasoning_parts=None,
                          deadline_override: float | None = None, idle_guard: float | None = None) -> Any:
                 request_id = next(request_ids)
+                wait_deadline = deadline if deadline_override is None else deadline_override
+                # Setup requests used to wait with no silence guard. A missing reply then
+                # sat until the whole-request deadline, which this custom provider never
+                # inherited. The silence window now covers initialize, session/new, and
+                # session/set_config_option as well as session/prompt.
+                if idle_guard is None and method != "session/prompt":
+                    idle_guard = _idle_guard_seconds()
+                if method != "session/prompt":
+                    _dbg_log("setup wait: %s idle_guard=%.0fs" % (method, idle_guard or 0.0))
+                write_timeout = _idle_guard_seconds()
+                remaining = wait_deadline - time.monotonic()
+                if remaining > 0:
+                    write_timeout = min(write_timeout, remaining)
+                payload = json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n"
                 try:
-                    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}) + "\n")
-                    proc.stdin.flush()
+                    _write_stdin_bounded(proc, payload, write_timeout)
                 except OSError:
                     if proc.poll() is None:
                         raise
-                wait_deadline = deadline if deadline_override is None else deadline_override
                 # Idle guard: any server->client message (text chunk, thought, tool_call,
                 # tool_call_update, usage_update, permission/fs request) is liveness.
                 idle_window = idle_guard if idle_guard else None
@@ -499,9 +540,12 @@ class WarmACPClient:
                 }
             return "".join(text_parts), "".join(reasoning_parts)
         except (RuntimeError, TimeoutError, OSError) as exc:
-            # An idle-timeout worker is silent mid-turn: recycle it (never hand a
-            # half-run harness session to the next request). Key faults still rotate.
-            healthy = not isinstance(exc, WarmACPIdleTimeout) and not _is_poisonous(str(exc))
+            # An idle-timeout or blocked write means this worker cannot be reused.
+            # Key faults still rotate.
+            healthy = (
+                not isinstance(exc, (WarmACPIdleTimeout, WarmACPWriteTimeout))
+                and not _is_poisonous(str(exc))
+            )
             raise
         finally:
             self._release_slot(slot, healthy=healthy)
@@ -515,8 +559,11 @@ class WarmACPClient:
         buffering."""
         if isinstance(msg, dict) and msg.get("method") == "session/request_permission" and process.stdin is not None:
             from agent.acp_client import _jsonrpc_result
-            process.stdin.write(json.dumps(_jsonrpc_result(msg.get("id"), _permission_result(msg.get("params") or {}))) + "\n")
-            process.stdin.flush()
+            _write_stdin_bounded(
+                process,
+                json.dumps(_jsonrpc_result(msg.get("id"), _permission_result(msg.get("params") or {}))) + "\n",
+                _idle_guard_seconds(),
+            )
             return True
         if on_chunk is not None and isinstance(msg, dict) and msg.get("method") == "session/update":
             update = (msg.get("params") or {}).get("update") or {}

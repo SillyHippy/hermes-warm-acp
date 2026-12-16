@@ -1,0 +1,56 @@
+# marker: BLANK_STREAM_HEARTBEAT_NOT_A_REPLY
+# paths: agent/chat_completion_helpers.py
+--- a/agent/chat_completion_helpers.py
++++ b/agent/chat_completion_helpers.py
+@@ -508,6 +508,28 @@
+     return anthropic_kwargs
+ 
+ 
++def _blank_stream_heartbeat(chunk: Any) -> bool:
++    """True when a stream chunk carries no reply text, tool call, or finish.
++
++    BLANK_STREAM_HEARTBEAT_NOT_A_REPLY
++    """
++    choices = getattr(chunk, "choices", None)
++    if not choices:
++        return False
++    choice = choices[0]
++    if getattr(choice, "finish_reason", None):
++        return False
++    delta = getattr(choice, "delta", None)
++    if delta is None:
++        return False
++    if getattr(delta, "tool_calls", None):
++        return False
++    if getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None):
++        return False
++    content = getattr(delta, "content", None)
++    return content is None or content == ""
++
++
+ def _estimate_chunk_bytes(chunk: Any) -> int:
+     """Cheap per-chunk size estimate for the stream diagnostic counters: delta
+     string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
+@@ -2818,12 +2840,19 @@
+         return diag
+ 
+     def _count_chunk(self, diag, chunk) -> None:
+-        """Stamp liveness for a real chunk; diagnostics are best-effort."""
++        """Stamp liveness for a real chunk; diagnostics are best-effort.
++
++        BLANK_STREAM_HEARTBEAT_NOT_A_REPLY: an empty keepalive still refreshes
++        the stale clock so an alive-silent worker is not killed, but it is not
++        a received reply and must not be labeled as one.
++        """
+         self.last_chunk_time["t"] = time.time()
+-        self.agent._touch_activity("receiving stream response")
++        blank = _blank_stream_heartbeat(chunk)
++        if not blank:
++            self.agent._touch_activity("receiving stream response")
+         with contextlib.suppress(Exception):
+             diag["chunks"] = int(diag.get("chunks", 0)) + 1
+-            if diag.get("first_chunk_at") is None:
++            if not blank and diag.get("first_chunk_at") is None:
+                 diag["first_chunk_at"] = self.last_chunk_time["t"]
+             # Delta-length estimate: ~3x cheaper than repr() per chunk.
+             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)
