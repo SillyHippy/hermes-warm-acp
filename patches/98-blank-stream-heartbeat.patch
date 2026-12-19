@@ -1,8 +1,10 @@
 # marker: BLANK_STREAM_HEARTBEAT_NOT_A_REPLY
 # paths: agent/chat_completion_helpers.py
+diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
+index 4ba23898667..54b20f291ac 100644
 --- a/agent/chat_completion_helpers.py
 +++ b/agent/chat_completion_helpers.py
-@@ -508,6 +508,28 @@
+@@ -504,6 +504,28 @@ def _merge_nous_portal_messages_extra_body(agent, anthropic_kwargs: dict, api_me
      return anthropic_kwargs
  
  
@@ -31,7 +33,7 @@
  def _estimate_chunk_bytes(chunk: Any) -> int:
      """Cheap per-chunk size estimate for the stream diagnostic counters: delta
      string lengths plus a framing floor (~3x cheaper than ``len(repr(chunk))``
-@@ -2818,12 +2840,19 @@
+@@ -2763,12 +2785,19 @@ class _StreamingCall(StreamingWaitMonitor):
          return diag
  
      def _count_chunk(self, diag, chunk) -> None:
@@ -52,5 +54,5 @@
 -            if diag.get("first_chunk_at") is None:
 +            if not blank and diag.get("first_chunk_at") is None:
                  diag["first_chunk_at"] = self.last_chunk_time["t"]
+                 api_timing_mark(self.agent, "first_chunk")
              # Delta-length estimate: ~3x cheaper than repr() per chunk.
-             diag["bytes"] = int(diag.get("bytes", 0)) + _estimate_chunk_bytes(chunk)

@@ -92,15 +92,33 @@ slot.initialized = True
 # configOptions before it sends a prompt, and an unadvertised model is refused
 # (VibeSelectionError) instead of being sent blind. That makes this dead test a
 # real check that the hermes_cli.vibe_acp_catalog dependency is installed.
+# The reply is queued when session/new is written: a turn drains stale inbox messages first.
 STUB_MODEL = "stub-model"
-slot.inbox.put({"jsonrpc": "2.0", "id": 1, "result": {
-    "sessionId": "stub-session",
-    "configOptions": [{
-        "id": "model", "currentValue": STUB_MODEL, "name": "Model",
-        "options": [{"value": STUB_MODEL, "name": STUB_MODEL}],
-    }],
-}})
-client._slots = [slot]
+
+
+class _AnsweringStdin(io.StringIO):
+    def write(self, s):
+        import json as _json
+        for line in s.splitlines():
+            msg = _json.loads(line)
+            if msg.get("method") == "session/new":
+                slot.inbox.put({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                    "sessionId": "stub-session",
+                    "configOptions": [{
+                        "id": "model", "currentValue": STUB_MODEL, "name": "Model",
+                        "options": [{"value": STUB_MODEL, "name": STUB_MODEL}],
+                    }],
+                }})
+        return super().write(s)
+
+
+proc.stdin = _AnsweringStdin()
+# Seats: a keyless turn gets a one-off spawned process, so the stub must own a session key.
+STUB_KEY = "session|idle-guard-stub"
+slot.key = STUB_KEY
+client._pool.spare_target = 0
+client._pool.slots[:] = [slot]
+client._pool.seats[STUB_KEY] = slot
 client._template = lambda: _FakeTemplate()
 client._tpl_cache = client._template()
 
@@ -108,10 +126,16 @@ window = mod._idle_guard_seconds()
 t0 = time.monotonic()
 raised = None
 try:
-    client._drive_session(timeout_seconds=60, model=STUB_MODEL, prompt_text="SILENT_TURN")
+    client._drive_session(timeout_seconds=60, model=STUB_MODEL, prompt_text="SILENT_TURN",
+                          session_key=STUB_KEY)
 except Exception as exc:  # noqa: BLE001 - the type IS the assertion
     raised = exc
 elapsed = time.monotonic() - t0
+# Retired seats are killed on a background thread.
+for _ in range(50):
+    if proc.terminated:
+        break
+    time.sleep(0.1)
 
 results = []
 
