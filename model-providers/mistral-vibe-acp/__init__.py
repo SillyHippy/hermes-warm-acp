@@ -1,3 +1,4 @@
+# MARKER: VIBE_SESSION_SEATS
 """Mistral Vibe ACP provider — Hermes drives the real ``vibe-acp`` harness over ACP stdio.
 
 Why ACP instead of the API key: as of the December 2026 billing cycle, Mistral
@@ -18,10 +19,17 @@ fresh ACP session per turn (session/new -> model select -> prompt -> close).
 Context flow is identical to the cold path (Hermes sends the pruned active
 window every turn) — only the spawn/handshake cost is gone.
 
-Failure handling: any request error poisons the worker — slot killed, next
-checkout respawns through the rotator, which picks the next live pool key.
-``is_closed`` stays False while a warm worker exists (lifecycle code would
-otherwise close() the pool right after the first turn). ``close()`` tears down.
+SESSION SEATS (2026-12-18): one warm process per Hermes session key, bound for
+the process's life and never handed to another session, so no conversation
+can read another's text. Reply text is accepted only when tagged with the
+turn's own ACP sessionId. A seat closes on Hermes session finalize/reset/delete
+or after VIBE_SEAT_IDLE_SECONDS (default 1800) idle; the session's Vibe
+sessionId is remembered and reopened with session/load when the thread returns.
+
+Failure handling: any failed turn retires its process (never reused). The next
+checkout spawns through the rotator, which picks the next live pool key, and
+reopens the saved session. A key fault or worker death before any text reached
+the user is retried once inside the same turn. ``close()`` only detaches.
 Opt-in to THIS provider only — the generic ACPClient and its invariant tests
 are untouched, so every other ACP seat keeps today's behavior.
 """
@@ -127,20 +135,34 @@ def _is_poisonous(error_text: str) -> bool:
 
 
 def _conversation_key() -> str:
-    """This turn's chat identity. ContextVar only — never the shared process env."""
+    """This turn's Hermes session ID (chat identity only as fallback). ContextVar only — never
+    the shared process env. Session ID first: subagents and /new get their own seat."""
     try:
         from gateway.session_context import bound_session_env
+        sid = bound_session_env("HERMES_SESSION_ID")
+        if sid:
+            return "session|" + sid
         platform = bound_session_env("HERMES_SESSION_PLATFORM")
         chat = bound_session_env("HERMES_SESSION_CHAT_ID")
         thread = bound_session_env("HERMES_SESSION_THREAD_ID")
         if chat or thread:
             return "chat|" + "|".join((platform, chat, thread))
-        sid = bound_session_env("HERMES_SESSION_ID")
-        if sid:
-            return "session|" + sid
     except Exception:
         pass
     return ""
+
+
+_RETRYABLE_MARKERS = ("exited early", "replaced mid-request", "out of vibe allowance", "usage_limit")
+
+
+def _retryable(exc: BaseException) -> bool:
+    """Key fault or dead worker: a fresh process (next key) can finish the same turn."""
+    if isinstance(exc, (WarmACPIdleTimeout, WarmACPWriteTimeout)):
+        return False
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+        return True
+    text = str(exc)
+    return _is_poisonous(text) or any(m in text.lower() for m in _RETRYABLE_MARKERS)
 
 
 def _history_fingerprint(messages: list[dict[str, Any]], model: str) -> str:
@@ -169,7 +191,12 @@ VIBE_KEEPALIVE = object()
 
 
 class _WarmSlot:
-    """One live rotator(+vibe-acp) process with process-lifetime IO plumbing."""
+    """One live rotator(+vibe-acp) process with process-lifetime IO plumbing.
+
+    VIBE_SESSION_SEATS: a process serves exactly ONE Hermes session key for its whole
+    life (``key``). An unclaimed spare has ``key == ""``; once claimed it is never
+    handed to another session — it is retired instead.
+    """
 
     def __init__(self, proc) -> None:
         self.proc = proc
@@ -177,9 +204,15 @@ class _WarmSlot:
         self.request_ids = iter(range(1, 1 << 62))
         self.initialized = False
         self.busy = False
-        # One ACP session per Hermes thread, kept open so later turns send only the new message.
+        # The owning session's ACP session, kept open so later turns send only the new message.
         self.sessions: dict[str, dict[str, Any]] = {}
         self.last_used = time.monotonic()
+        self.key = ""
+        self.ephemeral = False
+        self.close_after = False
+        # Only session/update traffic tagged with this ACP sessionId reaches the reply.
+        self.expected_session: str | None = None
+        self.last_usage: dict[str, Any] | None = None
 
         def _decode(line: str) -> dict[str, Any]:
             try:
@@ -199,32 +232,58 @@ class _WarmSlot:
         threading.Thread(target=_pump, args=(proc.stderr, lambda line: self.stderr_lines.append(line)), daemon=True).start()
 
 
-
 _POOLS_LOCK = threading.RLock()
 _VIBE_WARM_POOLS: "dict[tuple, _SharedWarmPool]" = {}
-_DETACH_GRACE_ENV = "VIBE_WARM_DETACH_GRACE"
-_DETACH_GRACE_DEFAULT = 600.0
+
+_SEAT_IDLE_ENV = "VIBE_SEAT_IDLE_SECONDS"
+_SEAT_IDLE_DEFAULT = 1800.0
+_SPARES_ENV = "VIBE_WARM_SPARES"
+_SPARES_DEFAULT = 1
+_SEAT_WAIT_SECONDS = 60.0
+_RECORDS_MAX = 512
+_RECORD_TTL_SECONDS = 7 * 24 * 3600.0
+_JANITOR_INTERVAL = 60.0
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except Exception:
+        return default
+
+
+def _seat_log(event: str, **fields: Any) -> None:
+    _dbg_log("SEAT " + event + " " + " ".join("%s=%s" % (k, fields[k]) for k in sorted(fields)))
 
 
 class _SharedWarmPool:
-    """Process-wide warm-lane state shared by every WarmACPClient handle.
+    """Process-wide seat state shared by every WarmACPClient handle.
 
-    VIBE_WARM_POOLS (2026-12-06): the gateway news a WarmACPClient per provider
-    pickup and close()s the handle after turns, so per-client state churned away
-    the thread's warm seat (fresh ACP session + full-history resend). All
-    handles attach to ONE pool keyed by (command, args); close() only DETACHES,
-    and the last detach starts an idle reaper (VIBE_WARM_DETACH_GRACE seconds,
-    default 600) instead of killing live workers while a thread may still be open.
+    VIBE_SESSION_SEATS (2026-12-18): one warm process per Hermes session key.
+    ``seats`` maps a key to the process that owns it; ``records`` remembers each
+    key's Vibe sessionId after its process is gone so a returning thread reopens
+    the saved session (session/load) instead of resending its history. Up to
+    ``pool_size`` seats plus ``spare_target`` pre-initialized unclaimed spares.
     """
 
     def __init__(self, key, pool_size) -> None:
+        from collections import OrderedDict
+
         self.key = key
         self.lock = threading.RLock()
+        self.cond = threading.Condition(self.lock)
         self.slots: list = []
         self.active_processes: set = set()
         self.pool_size = max(1, int(pool_size))
         self.refcount = 0
         self.reaper = None
+        self.seats: dict[str, _WarmSlot] = {}
+        self.records: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self.spare_target = max(0, int(_env_float(_SPARES_ENV, _SPARES_DEFAULT)))
+        self.warming = 0
+        self.janitor: threading.Thread | None = None
+        self.spawn_slot = None
+        self.initialize_params = None
 
 
 def _attach_shared_pool(key, pool_size) -> "_SharedWarmPool":
@@ -236,56 +295,148 @@ def _attach_shared_pool(key, pool_size) -> "_SharedWarmPool":
         else:
             pool.pool_size = max(pool.pool_size, int(pool_size))
         pool.refcount += 1
-        if pool.reaper is not None:
-            pool.reaper.cancel()
-            pool.reaper = None
         return pool
 
 
-def _terminate_shared_proc(pool: "_SharedWarmPool", proc) -> None:
+def _detach_shared_pool(pool: "_SharedWarmPool") -> None:
+    # Seats outlive client handles: the janitor closes them on idle or session end.
+    with _POOLS_LOCK:
+        pool.refcount = max(0, pool.refcount - 1)
+
+
+def _kill_proc(proc) -> None:
     try:
         proc.terminate()
         proc.wait(timeout=2)
     except Exception:
         with contextlib.suppress(Exception):
             proc.kill()
-    with contextlib.suppress(KeyError):
-        pool.active_processes.discard(proc)
 
 
-def _reap_shared_pool(pool: "_SharedWarmPool") -> None:
+def _retire_locked(pool: "_SharedWarmPool", slot: _WarmSlot, reason: str) -> None:
+    """Unhook ``slot`` from the pool now; close its ACP session and kill it off-lock."""
+    with contextlib.suppress(ValueError):
+        pool.slots.remove(slot)
+    if slot.key and pool.seats.get(slot.key) is slot:
+        pool.seats.pop(slot.key, None)
+    _seat_log("retire", key=slot.key or "-", reason=reason.replace(" ", "_"),
+              pid=getattr(slot.proc, "pid", None), ephemeral=slot.ephemeral)
+    session_id = slot.expected_session
+
+    def _close() -> None:
+        if session_id and slot.proc.poll() is None and getattr(slot.proc, "stdin", None) is not None:
+            with contextlib.suppress(Exception):
+                _write_stdin_bounded(slot.proc, json.dumps({
+                    "jsonrpc": "2.0", "id": next(slot.request_ids), "method": "session/close",
+                    "params": {"sessionId": session_id}}) + "\n", 2.0)
+                time.sleep(0.3)
+        _kill_proc(slot.proc)
+        with contextlib.suppress(KeyError):
+            pool.active_processes.discard(slot.proc)
+
+    threading.Thread(target=_close, daemon=True).start()
+    pool.cond.notify_all()
+
+
+def _forget_session(session_id: Any, *, forget_record: bool, reason: str) -> None:
+    """Close the seat of a Hermes session that ended; drop its reopen record when it is gone for good."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    key = "session|" + sid
     with _POOLS_LOCK:
-        if pool.refcount > 0:
-            return
-        if _VIBE_WARM_POOLS.get(pool.key) is pool:
-            _VIBE_WARM_POOLS.pop(pool.key, None)
+        pools = list(_VIBE_WARM_POOLS.values())
+    for pool in pools:
         with pool.lock:
-            for slot in list(pool.slots):
-                _terminate_shared_proc(pool, slot.proc)
-            pool.slots.clear()
-            pool.active_processes.clear()
+            slot = pool.seats.get(key)
+            if slot is not None:
+                if slot.busy:
+                    slot.close_after = True
+                else:
+                    _retire_locked(pool, slot, reason)
+            if forget_record:
+                pool.records.pop(key, None)
 
 
-def _detach_shared_pool(pool: "_SharedWarmPool") -> None:
-    with _POOLS_LOCK:
-        pool.refcount = max(0, pool.refcount - 1)
-        if pool.refcount > 0 or pool.reaper is not None:
+def _on_session_finalize(session_id: Any = None, **_: Any) -> None:
+    _forget_session(session_id, forget_record=False, reason="hermes session finalized")
+    return None
+
+
+def _on_session_reset(old_session_id: Any = None, **_: Any) -> None:
+    _forget_session(old_session_id, forget_record=True, reason="hermes session reset")
+    return None
+
+
+def _on_session_delete(session_id: Any = None, **_: Any) -> None:
+    _forget_session(session_id, forget_record=True, reason="hermes session deleted")
+    return None
+
+
+_SESSION_HOOKS = (
+    ("on_session_finalize", _on_session_finalize),
+    ("on_session_reset", _on_session_reset),
+    ("on_session_delete", _on_session_delete),
+)
+
+
+def _ensure_session_hooks() -> None:
+    """Best-effort: model-provider plugins get no ``register(ctx)``, so subscribe straight on the
+    plugin manager. Idempotent; re-run each turn because a plugin reload rebuilds the hook table."""
+    try:
+        from hermes_cli.plugins import get_plugin_manager
+
+        hooks = getattr(get_plugin_manager(), "_hooks", None)
+        if not isinstance(hooks, dict):
             return
+        for name, callback in _SESSION_HOOKS:
+            callbacks = hooks.setdefault(name, [])
+            if callback not in callbacks:
+                callbacks.append(callback)
+    except Exception:
+        pass
+
+
+def _janitor_loop(pool: "_SharedWarmPool") -> None:
+    while True:
+        time.sleep(_JANITOR_INTERVAL)
         try:
-            grace = float(os.environ.get(_DETACH_GRACE_ENV, "") or _DETACH_GRACE_DEFAULT)
-        except Exception:
-            grace = _DETACH_GRACE_DEFAULT
-        if grace <= 0:
-            _reap_shared_pool(pool)
-            return
-        t = threading.Timer(grace, _reap_shared_pool, args=(pool,))
-        t.daemon = True
-        t.start()
-        pool.reaper = t
+            idle_limit = _env_float(_SEAT_IDLE_ENV, _SEAT_IDLE_DEFAULT)
+            now = time.monotonic()
+            with pool.lock:
+                for slot in list(pool.slots):
+                    if slot.busy:
+                        continue
+                    if slot.proc.poll() is not None:
+                        _retire_locked(pool, slot, "process exited")
+                    elif slot.key and now - slot.last_used >= idle_limit:
+                        _retire_locked(pool, slot, "idle timeout")
+                cutoff = time.time() - _RECORD_TTL_SECONDS
+                for key in [k for k, rec in pool.records.items() if rec.get("ts", 0) < cutoff]:
+                    pool.records.pop(key, None)
+            _ensure_session_hooks()
+        except Exception as exc:
+            _dbg_log("SEAT janitor error %r" % (exc,))
+
+
+def _shutdown_all_pools() -> None:
+    with _POOLS_LOCK:
+        pools = list(_VIBE_WARM_POOLS.values())
+    for pool in pools:
+        # Retired seats leave pool.slots at once but are killed off-thread; a daemon close thread
+        # dies with the interpreter, so reap them from active_processes too.
+        procs = {slot.proc for slot in list(pool.slots)} | set(pool.active_processes)
+        for proc in procs:
+            _kill_proc(proc)
+
+
+import atexit as _atexit
+
+_atexit.register(_shutdown_all_pools)
 
 
 class WarmACPClient:
-    """OpenAI-shaped facade over a keep-warm ACP process for one provider.
+    """OpenAI-shaped facade over keep-warm ACP processes, one per Hermes session.
 
     Drives the tested base-class session plumbing (monkey-patched onto the warm
     proc) so JSON-RPC request semantics, fs/permission bridges, error strings
@@ -296,8 +447,6 @@ class WarmACPClient:
         self._template_kwargs: dict[str, Any] = dict(client_kwargs)
         self._template_kwargs["command"] = command
         self._template_kwargs["args"] = list(args)
-        # VIBE_WARM_POOLS: attach to the process-wide shared pool so the thread's
-        # warm seat (workers + cached ACP sessions) survives client churn.
         self._pool = _attach_shared_pool((str(command), tuple(args)), pool_size)
         self._lock = self._pool.lock
         self._slots = self._pool.slots
@@ -306,6 +455,12 @@ class WarmACPClient:
         self.is_closed = False
         self._make_chat_facade()
         self._spawn_count = 0
+        with self._pool.lock:
+            if self._pool.spawn_slot is None:
+                self._pool.spawn_slot = self._spawn_slot
+            if self._pool.janitor is None:
+                self._pool.janitor = threading.Thread(target=_janitor_loop, args=(self._pool,), daemon=True)
+                self._pool.janitor.start()
 
     # -- template ----------------------------------------------------------
     def _template(self) -> Any:
@@ -327,30 +482,123 @@ class WarmACPClient:
 
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create_chat_completion))
 
-    # -- slot pool ---------------------------------------------------------
-    def _acquire_slot(self) -> _WarmSlot:
+    # -- seats -------------------------------------------------------------
+    def _acquire_slot(self, session_key: str = "", wait_seconds: float = _SEAT_WAIT_SECONDS) -> _WarmSlot:
+        """This session's own process. Never another session's: a key's seat is
+        bound for life, a new key claims a fresh spare/spawn, and a turn with no
+        key (discovery, unbound callers) gets a one-off process closed afterwards."""
         if getattr(self, "is_closed", False):
             raise RuntimeError("Warm ACP client handle is closed; create a new handle")
-        with self._lock:
-            for slot in self._slots:
-                if not slot.busy:
-                    if slot.proc.poll() is None:
+        if not session_key:
+            return self._spawn_ephemeral("no session key")
+        pool = self._pool
+        deadline = time.monotonic() + max(0.0, wait_seconds)
+        with pool.cond:
+            while True:
+                slot = pool.seats.get(session_key)
+                if slot is not None and slot.proc.poll() is not None:
+                    _retire_locked(pool, slot, "process exited")
+                    slot = None
+                if slot is not None:
+                    if not slot.busy:
                         slot.busy = True
                         slot.last_used = time.monotonic()
                         return slot
-                    self._drop_slot_locked(slot)  # dead idle worker
-            if len(self._slots) < self._pool_size:
-                slot = self._spawn_slot()
-                self._slots.append(slot)
-                slot.busy = True
-                return slot
-            raise TimeoutError("Warm ACP pool exhausted")
-        raise TimeoutError("unreachable")
+                else:
+                    slot = self._claim_locked(session_key)
+                    if slot is not None:
+                        return slot
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                pool.cond.wait(min(remaining, 1.0))
+        return self._spawn_ephemeral("seat busy past wait")
+
+    def _claim_locked(self, session_key: str) -> _WarmSlot | None:
+        pool = self._pool
+        bound = [s for s in pool.slots if s.key]
+        if len(bound) >= pool.pool_size:
+            idle = [s for s in bound if not s.busy]
+            if not idle:
+                return None
+            victim = min(idle, key=lambda s: s.last_used)
+            _retire_locked(pool, victim, "evicted for new session")
+        for slot in list(pool.slots):
+            if slot.key or slot.busy:
+                continue
+            if slot.proc.poll() is not None:
+                _retire_locked(pool, slot, "spare exited")
+                continue
+            self._bind_locked(slot, session_key, "spare")
+            return slot
+        slot = self._spawn_slot()
+        pool.slots.append(slot)
+        self._bind_locked(slot, session_key, "spawn")
+        return slot
+
+    def _bind_locked(self, slot: _WarmSlot, session_key: str, source: str) -> None:
+        slot.key = session_key
+        slot.busy = True
+        slot.last_used = time.monotonic()
+        self._pool.seats[session_key] = slot
+        _seat_log("bind", key=session_key, source=source, pid=getattr(slot.proc, "pid", None),
+                  seats=len(self._pool.seats))
+        self._refill_spares_locked()
+
+    def _spawn_ephemeral(self, reason: str) -> _WarmSlot:
+        slot = self._spawn_slot()
+        slot.ephemeral = True
+        slot.busy = True
+        _seat_log("ephemeral", reason=reason.replace(" ", "_"), pid=getattr(slot.proc, "pid", None))
+        return slot
+
+    def _refill_spares_locked(self) -> None:
+        pool = self._pool
+        spares = sum(1 for s in pool.slots if not s.key)
+        missing = pool.spare_target - spares - pool.warming
+        for _ in range(max(0, missing)):
+            pool.warming += 1
+            threading.Thread(target=self._warm_spare, daemon=True).start()
+
+    def _warm_spare(self) -> None:
+        """Spawn + initialize an unclaimed process so a new thread skips the ~2.4s handshake."""
+        from agent.acp_client import _INITIALIZE_PARAMS
+
+        pool = self._pool
+        slot = None
+        try:
+            slot = self._spawn_slot()
+            request_id = next(slot.request_ids)
+            _write_stdin_bounded(slot.proc, json.dumps({"jsonrpc": "2.0", "id": request_id, "method": "initialize",
+                                                        "params": _INITIALIZE_PARAMS}) + "\n", 10.0)
+            deadline = time.monotonic() + 60.0
+            while time.monotonic() < deadline and slot.proc.poll() is None:
+                try:
+                    msg = slot.inbox.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if isinstance(msg, dict) and msg.get("id") == request_id:
+                    if "error" in msg:
+                        raise RuntimeError("spare initialize failed: %r" % (msg.get("error"),))
+                    slot.initialized = True
+                    break
+            if not slot.initialized:
+                raise RuntimeError("spare initialize timed out")
+            with pool.lock:
+                pool.slots.append(slot)
+                pool.cond.notify_all()
+            _seat_log("spare_ready", pid=getattr(slot.proc, "pid", None))
+            slot = None
+        except Exception as exc:
+            _dbg_log("SEAT spare failed %r" % (exc,))
+        finally:
+            with pool.lock:
+                pool.warming = max(0, pool.warming - 1)
+            if slot is not None:
+                _kill_proc(slot.proc)
 
     def _drop_slot_locked(self, slot: _WarmSlot) -> None:
-        with contextlib.suppress(ValueError):
-            self._slots.remove(slot)
-        self._terminate_proc(slot.proc)
+        _retire_locked(self._pool, slot, "dropped")
 
     def _spawn_slot(self) -> _WarmSlot:
         """Spawn a fresh warm process using the base client's real _spawn."""
@@ -371,23 +619,47 @@ class WarmACPClient:
         return _WarmSlot(proc)
 
     def _terminate_proc(self, proc) -> None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=2)
-        except Exception:
-            with contextlib.suppress(Exception):
-                proc.kill()
+        _kill_proc(proc)
         with contextlib.suppress(KeyError):
             self._active_processes.discard(proc)
 
     def _release_slot(self, slot: _WarmSlot, *, healthy: bool = True) -> None:
-        with self._lock:
+        with self._pool.cond:
             slot.busy = False
-            if not healthy or slot.proc.poll() is not None:
-                self._drop_slot_locked(slot)
+            slot.last_used = time.monotonic()
+            if slot.ephemeral:
+                _retire_locked(self._pool, slot, "ephemeral turn done")
+            elif not healthy:
+                _retire_locked(self._pool, slot, "turn failed")
+            elif slot.proc.poll() is not None:
+                _retire_locked(self._pool, slot, "process exited")
+            elif slot.close_after:
+                _retire_locked(self._pool, slot, "session ended during turn")
+            self._pool.cond.notify_all()
 
     def _all_procs(self):
         return [s.proc for s in self._slots]
+
+    def _checkout(self, session_key: str) -> _WarmSlot:
+        import inspect
+
+        acquire = self._acquire_slot
+        try:
+            takes_key = bool(inspect.signature(acquire).parameters)
+        except (TypeError, ValueError):
+            takes_key = True
+        return acquire(session_key) if takes_key else acquire()
+
+    def _remember(self, session_key: str, entry: dict[str, Any]) -> None:
+        pool = self._pool
+        with pool.lock:
+            pool.records[session_key] = {
+                "session_id": str((entry.get("session") or {}).get("sessionId") or ""),
+                "model": entry.get("model"), "fingerprint": entry.get("fingerprint"), "ts": time.time(),
+            }
+            pool.records.move_to_end(session_key)
+            while len(pool.records) > _RECORDS_MAX:
+                pool.records.popitem(last=False)
 
     # -- warm request driver -----------------------------------------------
     def _drive_session(
@@ -395,24 +667,59 @@ class WarmACPClient:
         allow_file_requests: bool = True, discovery: bool = False, on_chunk=None,
         session_key: str = "", turn_messages: list[dict[str, Any]] | None = None, thinking=None,
     ) -> tuple[Any, ...]:
-        """Run one turn on a warm proc, reusing the ACP session for the same Hermes thread.
+        """Run one turn on this session's own warm process.
 
-        ``on_chunk``: optional callback invoked with each live agent text chunk
-        (str) as it arrives over session/update — implements real streaming.
+        A key fault or worker death before any text reached the user is retried once:
+        the failed process is retired, the rotator in the fresh one picks the next live
+        key, and the saved Vibe session is reopened (session/load), so the conversation
+        continues without resending its history.
         """
+        _ensure_session_hooks()
+        attempts = 2 if (session_key and not discovery) else 1
+        delivered = {"any": False}
+        chunk_cb = None
+        if on_chunk is not None:
+            def chunk_cb(text: str) -> None:
+                delivered["any"] = True
+                on_chunk(text)
+        for attempt in range(attempts):
+            try:
+                return self._drive_once(
+                    timeout_seconds=timeout_seconds, model=model, prompt_text=prompt_text,
+                    allow_file_requests=allow_file_requests, discovery=discovery, on_chunk=chunk_cb,
+                    session_key=session_key, turn_messages=turn_messages, thinking=thinking,
+                )
+            except Exception as exc:
+                if attempt + 1 >= attempts or delivered["any"] or not _retryable(exc):
+                    raise
+                _seat_log("retry", key=session_key, error=type(exc).__name__)
+
+    def _drive_once(
+        self, *, timeout_seconds: float, model: str | None = None, prompt_text: str | None = None,
+        allow_file_requests: bool = True, discovery: bool = False, on_chunk=None,
+        session_key: str = "", turn_messages: list[dict[str, Any]] | None = None, thinking=None,
+    ) -> tuple[Any, ...]:
         from agent.acp_client import (
             _INITIALIZE_PARAMS, _model_selection_request, _session_model_ids, logger,
         )
 
         tpl = self._template()
-        slot = self._acquire_slot()
+        session_key = str(session_key or "").strip()
+        slot = self._checkout(session_key)
         proc = slot.proc
         deadline = time.monotonic() + timeout_seconds
         healthy = True
+        dropped = {"n": 0}
         try:
             request_ids = slot.request_ids
             inbox = slot.inbox
-            template_wait_ctx = None
+            while True:
+                try:
+                    inbox.get_nowait()
+                except queue.Empty:
+                    break
+            slot.expected_session = None
+            slot.last_usage = None
 
             def _request(method: str, params: dict[str, Any], *, text_parts=None, reasoning_parts=None,
                          deadline_override: float | None = None, idle_guard: float | None = None) -> Any:
@@ -436,8 +743,6 @@ class WarmACPClient:
                 except OSError:
                     if proc.poll() is None:
                         raise
-                # Idle guard: any server->client message (text chunk, thought, tool_call,
-                # tool_call_update, usage_update, permission/fs request) is liveness.
                 idle_window = idle_guard if idle_guard else None
                 idle_deadline = (time.monotonic() + idle_window) if idle_window else None
                 while time.monotonic() < wait_deadline and proc.poll() is None:
@@ -454,6 +759,17 @@ class WarmACPClient:
                                 % (idle_window, method, model or self.placeholder_model, _IDLE_GUARD_ENV)
                             )
                         continue
+                    if isinstance(msg, dict) and msg.get("method") == "session/update":
+                        params_ = msg.get("params") or {}
+                        tagged = str(params_.get("sessionId") or "")
+                        if tagged and tagged != slot.expected_session:
+                            # Not this turn's session (replay during session/load, or a stale
+                            # session's tail): never part of this reply.
+                            dropped["n"] += 1
+                            continue
+                        update_ = params_.get("update") or {}
+                        if update_.get("sessionUpdate") == "usage_update":
+                            slot.last_usage = update_
                     if idle_deadline is not None:
                         idle_deadline = time.monotonic() + idle_window
                     if self._handle(msg, process=proc, cwd=tpl._acp_cwd,
@@ -482,7 +798,6 @@ class WarmACPClient:
             if not slot.initialized:
                 _request("initialize", _INITIALIZE_PARAMS)
                 slot.initialized = True
-            session_key = str(session_key or "").strip()
             requested_model = str(model or "").strip()
             if "/" in requested_model:
                 requested_model = requested_model.split("/", 1)[1]
@@ -490,10 +805,31 @@ class WarmACPClient:
             if turn_messages and len(turn_messages) >= 2 and isinstance(turn_messages[-1], dict) and isinstance(turn_messages[-2], dict):
                 if turn_messages[-1].get("role") == "user" and turn_messages[-2].get("role") == "assistant":
                     prefix = turn_messages[:-2]
+            prefix_fp = _history_fingerprint(prefix, requested_model) if prefix is not None else None
             held = slot.sessions.get(session_key) if session_key else None
+            reopened = False
+            if held is None and session_key and prefix_fp is not None and not slot.ephemeral:
+                with self._pool.lock:
+                    record = dict(self._pool.records.get(session_key) or {})
+                if (record.get("session_id") and record.get("model") == requested_model
+                        and record.get("fingerprint") == prefix_fp):
+                    # VIBE_SESSION_REOPEN: this session's process was retired (idle, rotation,
+                    # crash). Vibe saved the conversation on disk; reopen it rather than resend.
+                    try:
+                        loaded = _request("session/load", {"sessionId": record["session_id"],
+                                                           "cwd": tpl._acp_cwd, "mcpServers": []}) or {}
+                        session_ = dict(loaded)
+                        session_["sessionId"] = record["session_id"]
+                        held = {"session": session_, "model": record["model"], "fingerprint": record["fingerprint"]}
+                        slot.sessions[session_key] = held
+                        reopened = True
+                    except (WarmACPIdleTimeout, WarmACPWriteTimeout):
+                        raise
+                    except Exception as exc:
+                        _seat_log("reopen_failed", key=session_key, error=str(exc)[:160].replace(" ", "_"))
             reuse = bool(
-                held and held.get("model") == requested_model and prefix is not None
-                and held.get("fingerprint") == _history_fingerprint(prefix, requested_model)
+                held and held.get("model") == requested_model and prefix_fp is not None
+                and held.get("fingerprint") == prefix_fp
             )  # VIBE_CONTINUATION_FIRST: same-session continuation is the default; VIBE_SESSION_INVALIDATION below drops to a fresh session only after a failed prompt.
             if reuse:
                 session = held["session"]
@@ -501,14 +837,16 @@ class WarmACPClient:
             else:
                 if session_key:
                     slot.sessions.pop(session_key, None)
+                reopened = False
                 session = _request("session/new", {"cwd": tpl._acp_cwd, "mcpServers": []}) or {}
                 prompt_source = list(turn_messages or [])
             session_id = str(session.get("sessionId") or "").strip()
             if not session_id:
                 raise RuntimeError("Warm ACP did not return a sessionId.")
+            slot.expected_session = session_id
             if discovery:
                 return _session_model_ids(session, tpl.model_entry_disabled)
-            if not reuse:
+            if not reuse or reopened:
                 from hermes_cli.vibe_acp_catalog import confirm
                 confirm(session, requested_model, _request)
             if thinking is not None:
@@ -534,18 +872,28 @@ class WarmACPClient:
                     slot.sessions.pop(session_key, None)
                 raise
             if session_key and turn_messages is not None:
-                slot.sessions[session_key] = {
+                entry = {
                     "session": session, "model": requested_model,
                     "fingerprint": _history_fingerprint(turn_messages, requested_model),
                 }
+                slot.sessions[session_key] = entry
+                if not slot.ephemeral:
+                    self._remember(session_key, entry)
+            meta = (slot.last_usage or {}).get("_meta") or {}
+            cost = (slot.last_usage or {}).get("cost") or {}
+            _seat_log("turn", key=session_key or "-", mode=("reuse" if reuse and not reopened else
+                                                           "reopen" if reopened else "new"),
+                      model=requested_model, prompt_chars=len(prompt_text or ""),
+                      context_tokens=(slot.last_usage or {}).get("used"),
+                      session_prompt_tokens=meta.get("promptTokens"), session_cached_tokens=meta.get("cachedTokens"),
+                      session_cost_usd=cost.get("amount") if isinstance(cost, dict) else None,
+                      dropped_foreign=dropped["n"], ephemeral=slot.ephemeral)
             return "".join(text_parts), "".join(reasoning_parts)
-        except (RuntimeError, TimeoutError, OSError) as exc:
-            # An idle-timeout or blocked write means this worker cannot be reused.
-            # Key faults still rotate.
-            healthy = (
-                not isinstance(exc, (WarmACPIdleTimeout, WarmACPWriteTimeout))
-                and not _is_poisonous(str(exc))
-            )
+        except BaseException:
+            # VIBE_SESSION_SEATS: a failed turn never leaves its process in service — a
+            # stale reply tail could otherwise reach the next turn. The seat's record
+            # survives, so the next turn reopens the saved session on a fresh process.
+            healthy = False
             raise
         finally:
             self._release_slot(slot, healthy=healthy)
@@ -758,9 +1106,7 @@ class WarmACPClient:
         return list(result or [])
 
     def close(self) -> None:
-        # VIBE_WARM_POOLS: detach only — live workers stay warm for the grace
-        # window so the next client pickup on an open thread reuses the same ACP
-        # session. True teardown happens in the idle reaper once no handle remains.
+        # Detach only: seats stay warm until their session ends or idles out.
         if getattr(self, "is_closed", False):
             return
         self.is_closed = True
@@ -869,7 +1215,7 @@ class MistralVibeACPProfile(ProviderProfile):
         client = WarmACPClient(
             command=_COMMAND,
             args=list(_ARGS),
-            pool_size=6,  # VIBE_POOL_SIZE: 6 warm lanes so a recycled worker never strands a chat.
+            pool_size=6,  # VIBE_POOL_SIZE: up to 6 session seats (plus warm spares); 7th evicts the longest-idle.
             api_key=kwargs.get("api_key") or "mistral-vibe-acp",
             base_url=kwargs.get("base_url") or "acp://mistral-vibe-acp",
         )

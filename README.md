@@ -13,8 +13,8 @@ so this path bills the Vibe pool.
 
 | path | sha256 | what it is |
 |---|---|---|
-| `model-providers/mistral-vibe-acp/__init__.py` | `a6a3fe27c4fd16a15e1ad473c0f9c647d957755d09fdeac0e18ca615f6847273` | provider profile, `WarmACPClient`, image bridge, keepalive facade, setup silence guard |
-| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.4.2` |
+| `model-providers/mistral-vibe-acp/__init__.py` | `9f6d3124af7820cbccf75195c944331d1c1883ade21e88b22e44d329db82289d` | provider profile, `WarmACPClient` with per-session seats, image bridge, keepalive facade, setup silence guard |
+| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.5.0` |
 | `scripts/vibe_acp_rotator.py` | `0a58ca8ac79dac552a431dfaf50d3becc9145f4edbf30b32577d500d4702de5a` | pool-key selector, `vibe-acp` launcher, request fast-fail, Vibe 3.2.x `usage_limit` rotation (bench-before-forward) |
 | `core/hermes_cli/vibe_acp_catalog.py` | `909ce38bceaabf404f03d598e0bd72f90e8de105a2b71e235878fbca03cb103e` | **required core dependency** (authenticated catalog + confirmed selection) |
 | `patches/94-vibe-acp-strict-*.patch` | — | six core patches, see below |
@@ -28,6 +28,7 @@ so this path bills the Vibe pool.
 | `patches/97-custom-provider-timeout-alias.patch` | — | `custom:<provider>` inherits the bare provider request and stale timeouts |
 | `patches/98-blank-stream-heartbeat.patch` | — | empty keepalive refreshes liveness and is not labeled a received reply |
 | `tests/test_acp_idle_guard_live.py` | — | optional live harness check, **bills Vibe calls** |
+| `tests/test_session_seats_live.py` | — | optional live seat check (two concurrent threads, no codeword bleed, close + reopen), **bills ~5 Vibe calls** |
 
 `mistral_vibe_acp_provider.py` and `vibe_acp_rotator.py` at the repo root are
 byte-identical compatibility copies of the two Python files above.
@@ -93,9 +94,24 @@ providers:
   sends only the new user message. Fresh sessions are the *fallback*, not the
   default: any prompt-level failure drops the thread's cached session so the retry
   opens a fresh one instead of stacking on a dead `sessionId`.
-- **Six warm lanes** (`pool_size=6`), acquired conversation-affinely so one chat
-  never splits across two workers. Each streamed turn owns its result holder in
-  the call frame — a holder on `self` is clobbered once the pool is shared.
+- **Session seats** (`VIBE_SESSION_SEATS`, plugin 1.5.0). Each Hermes session ID
+  (`HERMES_SESSION_ID`) owns one worker process for that process's whole life; a
+  seat is never handed to another session, so context cannot bleed between
+  threads. Up to `pool_size` (6) seats plus `VIBE_WARM_SPARES` (default 1)
+  pre-initialized spares, so a new thread skips the ~2.4 s handshake. Many seats
+  share the same pool key — keys are not one-per-worker. A turn with no session
+  key (discovery, unbound callers) gets a one-off process closed afterwards.
+- **Close and reopen.** A seat closes when its session is finalized, reset or
+  deleted (session hooks), or after `VIBE_SEAT_IDLE_SECONDS` (default 1800) idle.
+  The Vibe `sessionId` is remembered, and when the thread returns its new seat
+  reopens the saved session with `session/load` and sends only the new message
+  (measured: 466 prompt chars instead of ~60k, prompt cache hit). Key rotation
+  or a worker death before any text was delivered retires the seat and retries
+  once on a fresh process with the next key, reopening the same Vibe session.
+  Each streamed turn owns its result holder in the call frame, and `session/update`
+  traffic tagged with another session's ID is dropped (`dropped_foreign`).
+- **Seat log.** `SEAT` lines in the plugin debug log record `bind`, `reuse`,
+  `reopen`, `retire` (with reason) and `spare_ready`.
 - **Alive-keepalive.** While a turn is in flight and the worker process is alive,
   the stream yields an empty-delta chunk every ~20 s. A harness that is thinking
   or compacting is alive, not dead; without these the gateway's stale clock kills
@@ -220,6 +236,20 @@ hermes chat --provider mistral-vibe-acp -m mistral-vibe-acp/zai-glm-5-3 \
 Expected: `HERMES_VIBE_OK`.
 
 ## Verification history (what was actually run)
+
+- 2026-12-19, session seats (plugin 1.5.0) on Hermes v1.0.7 (`364f6582025d`):
+  dead suites `test_vibe_acp_plugin.py` 27/27, `test_acp_idle_guard.py` ALL PASS,
+  `test_vibe_setup_guard.py`, `test_rotator_environment.py`,
+  `test_rotator_usage_limit.py` and `test_acp_route_parity.py` pass;
+  `patches/94-vibe-acp-strict-model_switch_providers.patch` and
+  `patches/98-blank-stream-heartbeat.patch` rebuilt against stock v1.0.7 and
+  `git apply --check` clean. Live: `test_session_seats_live.py` PASS (two
+  concurrent threads kept their own codewords; thread A recalled its codeword after
+  its seat was closed and reopened). Through a restarted Zo gateway: separate seats
+  per session, close on finalize, reopen with 466 prompt chars and a cache hit.
+  Also deployed to VPS jls-nj-01 (direct plugin test passed twice, no orphaned
+  rotators) and the InstaBox clone (gateway turn passed; that box keeps
+  `~/.hermes` under `/data/home` and resolves `_COMMAND` at runtime).
 
 - 2026-12-14, named-route rollout: `95-named-acp-route.patch` applied on Zo main,
   VPS jls-nj-01 and the InstaBox clone (all at Hermes `0d114645`). Before any

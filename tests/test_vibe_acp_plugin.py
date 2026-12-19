@@ -297,6 +297,11 @@ class FakeSlot:
         self.sessions: dict = {}
         self.busy = False
         self.initialized = True
+        self.key = ""
+        self.ephemeral = False
+        self.close_after = False
+        self.expected_session = None
+        self.last_usage = None
         self.request_ids = iter(range(1000, 2000))
         self.inbox = queue.Queue()
         self.stderr_lines = []
