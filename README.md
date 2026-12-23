@@ -13,8 +13,8 @@ so this path bills the Vibe pool.
 
 | path | sha256 | what it is |
 |---|---|---|
-| `model-providers/mistral-vibe-acp/__init__.py` | `9f6d3124af7820cbccf75195c944331d1c1883ade21e88b22e44d329db82289d` | provider profile, `WarmACPClient` with per-session seats, image bridge, keepalive facade, setup silence guard |
-| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.5.0` |
+| `model-providers/mistral-vibe-acp/__init__.py` | `c3a6c95bbd13b91a0cdb2688d8ad49855bb6d89f957c63d8dc005ce5b6c9674b` | provider profile, `WarmACPClient` with per-session seats, native image blocks, keepalive facade, setup silence guard |
+| `model-providers/mistral-vibe-acp/plugin.yaml` | — | manifest, `version: 1.6.0` |
 | `scripts/vibe_acp_rotator.py` | `0a58ca8ac79dac552a431dfaf50d3becc9145f4edbf30b32577d500d4702de5a` | pool-key selector, `vibe-acp` launcher, request fast-fail, Vibe 3.2.x `usage_limit` rotation (bench-before-forward) |
 | `core/hermes_cli/vibe_acp_catalog.py` | `909ce38bceaabf404f03d598e0bd72f90e8de105a2b71e235878fbca03cb103e` | **required core dependency** (authenticated catalog + confirmed selection) |
 | `patches/94-vibe-acp-strict-*.patch` | — | six core patches, see below |
@@ -126,8 +126,15 @@ providers:
   answers every pending JSON-RPC id with an explicit error, so a dead worker costs
   ~2 s instead of the full stale window. Rotation is failure-driven only
   (401/402/429); a plain worker death never benches a key.
-- **Native vision.** The CLI reads images from files, so image parts are saved to
-  disk and referenced by absolute path; the model views them with its own vision.
+- **Native images** (`VIBE_NATIVE_IMAGES`, plugin 1.6.0). Image parts are sent to
+  `vibe-acp` as ACP image content blocks (the agent advertises
+  `promptCapabilities.image`). A vision model (GLM 5.3 Flash, Mistral 5, Large 4,
+  DeepSeek V4.1 Flash) views them directly; a model without image input (GLM 5.3)
+  gets them described by Vibe's own same-account vision fallback. Up to 8 newest
+  images per prompt go inline; an image Vibe would reject (format other than
+  PNG/JPEG/GIF/WebP, over 7.5 MiB, or past the count cap) is saved to disk and
+  referenced by path instead. The old path-only bridge made a blind model open the
+  file with `read_file`, which cannot see it, so it fell back to OCR.
 
 ## Core patches (`patches/94-*`)
 
@@ -237,6 +244,13 @@ Expected: `HERMES_VIBE_OK`.
 
 ## Verification history (what was actually run)
 
+- 2026-12-23, native images (plugin 1.6.0) on Zo, Vibe 3.2.2: dead suite
+  `test_vibe_acp_plugin.py` 35/35 (8 new image checks). Live, fresh process through
+  the plugin's `create_client()` streaming path, two turns per thread: GLM 5.3 read
+  a 300 KB and a 4 MB PNG screenshot correctly (turn 2 reused the session and
+  recalled the image), GLM 5.3 Flash read a 300 KB screenshot correctly. Direct ACP
+  comparison: path-only bridge on GLM 5.3 used ~142k tokens and fell back to OCR;
+  the inline block used ~28k.
 - 2026-12-19, session seats (plugin 1.5.0) on Hermes v1.0.7 (`364f6582025d`):
   dead suites `test_vibe_acp_plugin.py` 27/27, `test_acp_idle_guard.py` ALL PASS,
   `test_vibe_setup_guard.py`, `test_rotator_environment.py`,

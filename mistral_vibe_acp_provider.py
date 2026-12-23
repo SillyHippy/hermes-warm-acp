@@ -1,4 +1,4 @@
-# MARKER: VIBE_SESSION_SEATS
+# MARKER: VIBE_NATIVE_IMAGES
 """Mistral Vibe ACP provider — Hermes drives the real ``vibe-acp`` harness over ACP stdio.
 
 Why ACP instead of the API key: as of the December 2026 billing cycle, Mistral
@@ -856,11 +856,13 @@ class WarmACPClient:
                 if not any(o.get("id") == "thinking" and o.get("currentValue") == thinking for o in ack.get("configOptions", [])):
                     raise ValueError("Vibe did not confirm requested thinking level: " + str(thinking))
                 _dbg_log("Vibe confirmed thinking=%s reuse=%s" % (thinking, reuse))
+            image_blocks: list[dict[str, Any]] = []
             if prompt_text is None:
-                prompt_text = _format_messages_as_prompt(prompt_source, model=requested_model)
+                prompt_text, image_blocks = _prepare_acp_prompt(prompt_source, model=requested_model)
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
-            prompt = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt_text or ""}]}
+            prompt = {"sessionId": session_id,
+                      "prompt": [{"type": "text", "text": prompt_text or ""}, *image_blocks]}
             try:
                 _request("session/prompt", prompt, text_parts=text_parts, reasoning_parts=reasoning_parts,
                          idle_guard=_idle_guard_seconds())
@@ -883,7 +885,7 @@ class WarmACPClient:
             cost = (slot.last_usage or {}).get("cost") or {}
             _seat_log("turn", key=session_key or "-", mode=("reuse" if reuse and not reopened else
                                                            "reopen" if reopened else "new"),
-                      model=requested_model, prompt_chars=len(prompt_text or ""),
+                      model=requested_model, prompt_chars=len(prompt_text or ""), images=len(image_blocks),
                       context_tokens=(slot.last_usage or {}).get("used"),
                       session_prompt_tokens=meta.get("promptTokens"), session_cached_tokens=meta.get("cachedTokens"),
                       session_cost_usd=cost.get("amount") if isinstance(cost, dict) else None,
@@ -1114,74 +1116,109 @@ class WarmACPClient:
 
 
 _VIBE_IMAGE_DIR = "/root/.hermes/cache/scratch/vibe_acp_images"
+# Limits enforced by vibe.acp.image_blocks; an image outside them falls back to the on-disk path note.
+_ACP_IMAGE_MIMES = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+_ACP_MAX_IMAGE_BYTES = 10 * 1024 * 1024 * 3 // 4
+_ACP_MAX_IMAGES_PER_PROMPT = 8
 
 
-def _save_acp_image(part: dict[str, Any]) -> str | None:
-    """Persist an OpenAI-style image part to disk; the vibe CLI reads it with its own vision."""
+def _load_acp_image(part: dict[str, Any]) -> tuple[str, bytes] | None:
+    """Return (mime, raw bytes) for an OpenAI-style image part (data: or http(s) URL)."""
     import base64 as _b64
-    import binascii
-    import uuid as _uuid
     try:
         info = part.get("image_url") or {}
-        url = info.get("url") or ""
-        ext = "png"
+        url = (info.get("url") if isinstance(info, dict) else info) or ""
         if url.startswith("data:"):
             header, _, payload = url.partition(",")
-            try:
-                mime = header.split(";", 1)[0][5:]
-                ext = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png",
-                       "image/webp": "webp", "image/gif": "gif"}.get(mime, "png")
-            except Exception:
-                pass
+            mime = header.split(";", 1)[0][5:].strip().lower()
             raw = _b64.b64decode(payload, validate=False)
         elif url.startswith("http://") or url.startswith("https://"):
             import urllib.request
             with urllib.request.urlopen(url, timeout=60) as resp:
                 raw = resp.read()
-            ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
-            ext = {"image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png",
-                   "image/webp": "webp", "image/gif": "gif"}.get(ctype, "png")
+                mime = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         else:
             return None
-        os.makedirs(_VIBE_IMAGE_DIR, exist_ok=True)
-        path = os.path.join(_VIBE_IMAGE_DIR, f"img_{_uuid.uuid4().hex[:12]}.{ext}")
-        with open(path, "wb") as fh:
-            fh.write(raw)
-        return path
+        mime = "image/jpeg" if mime == "image/jpg" else mime
+        return mime, raw
     except Exception:
         return None
 
 
-def _format_messages_as_prompt(messages: list[dict[str, Any]], *, model: str | None = None) -> str:
-    """Vision-aware formatter: BaseModel exact formatter, plus image parts saved to disk and
-    referenced by absolute path so the vibe CLI's vision models (e.g. GLM 5.3 Flash) can read them."""
+def _save_acp_image(part: dict[str, Any], loaded: tuple[str, bytes] | None = None) -> str | None:
+    """Persist an image part to disk (fallback path for images Vibe would reject inline)."""
+    import uuid as _uuid
+    try:
+        loaded = loaded or _load_acp_image(part)
+        if not loaded:
+            return None
+        mime, raw = loaded
+        os.makedirs(_VIBE_IMAGE_DIR, exist_ok=True)
+        path = os.path.join(_VIBE_IMAGE_DIR, f"img_{_uuid.uuid4().hex[:12]}.{_ACP_IMAGE_MIMES.get(mime, 'png')}")
+        with open(path, "wb") as fh:
+            fh.write(raw)
+        return path
+    except Exception as exc:
+        _dbg_log("image save failed: %r" % (exc,))
+        return None
+
+
+def _prepare_acp_prompt(messages: list[dict[str, Any]], *, model: str | None = None,
+                        inline: bool = True) -> tuple[str, list[dict[str, Any]]]:
+    """Text prompt plus native ACP image blocks (VIBE_NATIVE_IMAGES).
+
+    Images go to Vibe as ACP image content blocks so the harness handles them itself: a
+    vision model views them directly and a blind model (e.g. GLM 5.3) gets them described by
+    Vibe's same-account vision fallback. The newest images up to Vibe's per-prompt cap are
+    sent inline; anything Vibe would reject (format, size, count) is saved to disk and
+    referenced by path instead.
+    """
+    import base64 as _b64
     import agent.acp_client as _acp_mod
+    positions = [(mi, pi) for mi, m in enumerate(messages or []) if isinstance(m, dict)
+                 and isinstance(m.get("content"), list)
+                 for pi, item in enumerate(m["content"])
+                 if isinstance(item, dict) and item.get("type") == "image_url"]
+    inline_ok = set(positions[-_ACP_MAX_IMAGES_PER_PROMPT:]) if inline else set()
+    blocks: list[dict[str, Any]] = []
     saved: list[str] = []
     stripped: list[dict[str, Any]] = []
-    for message in messages or []:
+    for mi, message in enumerate(messages or []):
         content = message.get("content") if isinstance(message, dict) else None
-        if isinstance(content, list):
-            new_parts: list[Any] = []
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "image_url":
-                    path = _save_acp_image(item)
-                    if path:
-                        saved.append(path)
-                        new_parts.append({"type": "text", "text": f"[image attachment saved to disk: {path}]"})
-                else:
-                    new_parts.append(item)
-            stripped.append({**message, "content": new_parts})
-        else:
+        if not isinstance(content, list):
             stripped.append(message)
+            continue
+        new_parts: list[Any] = []
+        for pi, item in enumerate(content):
+            if not (isinstance(item, dict) and item.get("type") == "image_url"):
+                new_parts.append(item)
+                continue
+            loaded = _load_acp_image(item)
+            if (loaded and (mi, pi) in inline_ok and loaded[0] in _ACP_IMAGE_MIMES
+                    and 0 < len(loaded[1]) <= _ACP_MAX_IMAGE_BYTES):
+                blocks.append({"type": "image", "mimeType": loaded[0],
+                               "data": _b64.b64encode(loaded[1]).decode("ascii")})
+                new_parts.append({"type": "text", "text": f"[image {len(blocks)} attached to this prompt]"})
+                continue
+            path = _save_acp_image(item, loaded)
+            if path:
+                saved.append(path)
+                new_parts.append({"type": "text", "text": f"[image attachment saved to disk: {path}]"})
+        stripped.append({**message, "content": new_parts})
     if saved:
-        # Concrete read instruction: the harness CLI can open files via its own tools (e.g. cat an
-        # image through a vision model). One line per image keeps the ordering explicit.
         note = "\n".join(
             f"The user attached an image. It has been saved to the absolute path below; open and "
             f"view it with your vision capability before answering: {p}" for p in saved
         )
         stripped.append({"role": "user", "content": [{"type": "text", "text": note}]})
-    return _acp_mod._format_messages_as_prompt(stripped, model=model)
+    if blocks or saved:
+        _dbg_log("images: inline=%d disk=%d" % (len(blocks), len(saved)))
+    return _acp_mod._format_messages_as_prompt(stripped, model=model), blocks
+
+
+def _format_messages_as_prompt(messages: list[dict[str, Any]], *, model: str | None = None) -> str:
+    """Text-only prompt: every image goes through the on-disk path note."""
+    return _prepare_acp_prompt(messages, model=model, inline=False)[0]
 
 
 class MistralVibeACPProfile(ProviderProfile):

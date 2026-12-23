@@ -384,6 +384,51 @@ def test_session_reuse_and_invalidation(mod):
 
 
 # --------------------------------------------------------------------- test 6
+def test_native_images(mod):
+    import base64
+    import json as _json
+    import struct
+    import zlib
+
+    def png(w=4, h=4):
+        row = b"\x00" + b"\xff\x00\x00" * w
+        chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+        return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                + chunk(b"IDAT", zlib.compress(row * h)) + chunk(b"IEND", b""))
+
+    def part(raw, mime="image/png"):
+        return {"type": "image_url", "image_url": {"url": f"data:{mime};base64," + base64.b64encode(raw).decode()}}
+
+    raw = png()
+    text, blocks = mod._prepare_acp_prompt([{"role": "user", "content": [{"type": "text", "text": "what is this"}, part(raw)]}])
+    check("images: data URL becomes one ACP image block", len(blocks) == 1 and blocks[0]["type"] == "image"
+          and blocks[0]["mimeType"] == "image/png" and base64.b64decode(blocks[0]["data"]) == raw, str(blocks)[:200])
+    check("images: inline image is not also sent as a disk path", "saved to disk" not in text, text[-300:])
+    _, blocks = mod._prepare_acp_prompt([{"role": "user", "content": [part(raw, "image/jpg")]}])
+    check("images: image/jpg normalised to image/jpeg", blocks and blocks[0]["mimeType"] == "image/jpeg", str(blocks)[:120])
+    text, blocks = mod._prepare_acp_prompt([{"role": "user", "content": [part(raw, "image/bmp")]}])
+    check("images: unsupported format falls back to the disk path", not blocks and "saved to disk" in text)
+    text, blocks = mod._prepare_acp_prompt([{"role": "user", "content": [part(b"\0" * (8 * 1024 * 1024))]}])
+    check("images: oversized image falls back to the disk path", not blocks and "saved to disk" in text)
+    text, blocks = mod._prepare_acp_prompt([{"role": "user", "content": [part(raw)] * 10}])
+    check("images: at most 8 inline, the rest by disk path", len(blocks) == 8 and text.count("saved to disk:") == 2)
+    check("images: text-only formatter never drops an image",
+          "saved to disk" in mod._format_messages_as_prompt([{"role": "user", "content": [part(raw)]}]))
+
+    session_payload = {"sessionId": "S9", "configOptions": [
+        {"id": "model", "currentValue": "zai-glm-5-3", "options": [{"value": "zai-glm-5-3", "name": "glm"}]}]}
+    slot = FakeSlot({"session/new": ("ok", session_payload), "session/prompt": ("ok", {"stopReason": "end_turn"})})
+    writes: list[str] = []
+    orig = slot._on_write
+    slot.proc.stdin._on_write = lambda r: (writes.append(r), orig(r))
+    _drive_with(mod, slot, session_key="img-thread", prompt_text=None,
+                turn_messages=[{"role": "user", "content": [{"type": "text", "text": "look"}, part(raw)]}])
+    prompts = [_json.loads(l) for w in writes for l in w.splitlines() if '"session/prompt"' in l]
+    content = prompts[-1]["params"]["prompt"] if prompts else []
+    check("images: session/prompt carries text then the image block",
+          [b.get("type") for b in content] == ["text", "image"], str([b.get("type") for b in content]))
+
+
 def test_strict_catalog_dependency(mod):
     check("strict catalog: no guessed fallback ids", tuple(mod._FALLBACK_MODELS) == (),
           repr(mod._FALLBACK_MODELS))
@@ -444,6 +489,7 @@ def main() -> int:
                test_facade_converts_sentinel_to_empty_delta,
                test_concurrent_streams_keep_their_own_text,
                test_session_reuse_and_invalidation,
+               test_native_images,
                test_strict_catalog_dependency,
                test_real_catalog_module_contract):
         try:
