@@ -135,6 +135,10 @@ providers:
   PNG/JPEG/GIF/WebP, over 7.5 MiB, or past the count cap) is saved to disk and
   referenced by path instead. The old path-only bridge made a blind model open the
   file with `read_file`, which cannot see it, so it fell back to OCR.
+  Hermes only hands an image to the plugin when the model row carries
+  `supports_vision: true` (under `providers.mistral-vibe-acp.models.<row>`); without
+  it Hermes describes the image with `auxiliary.vision` first, the plugin receives
+  text only, and the debug log shows `SEAT turn ... images=0`.
 
 ## Core patches (`patches/94-*`)
 
@@ -244,6 +248,15 @@ Expected: `HERMES_VIBE_OK`.
 
 ## Verification history (what was actually run)
 
+- 2026-12-23, plugin 1.6.0 rolled out with the Hermes v1.0.7/v1.0.6 → v1.0.8 update
+  on VPS jls-nj-01 (file byte-identical to this repo) and the InstaBox clone
+  (`/data/home` paths + runtime `_COMMAND` resolver kept). The repo's
+  `patches/9[4578]-*` apply cleanly to stock v1.0.8 (`a6a705983d77`). Both boxes
+  needed `supports_vision: true` added to their `mistral-vibe-acp` model rows; before
+  that, Insta's turn logged `images=0` (image pre-described by `auxiliary.vision`).
+  After: a one-shot `hermes chat --image` through each restarted gateway logged
+  `images: inline=1 disk=0` and `SEAT turn ... images=1`, and GLM 5.3 named the
+  colour of a solid test PNG on both boxes.
 - 2026-12-23, native images (plugin 1.6.0) on Zo, Vibe 3.2.2: dead suite
   `test_vibe_acp_plugin.py` 35/35 (8 new image checks). Live, fresh process through
   the plugin's `create_client()` streaming path, two turns per thread: GLM 5.3 read
