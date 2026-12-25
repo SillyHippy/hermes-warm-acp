@@ -1,0 +1,18 @@
+# marker: LOCAL-PATCH vibe-hygiene-msg-limit
+# paths: gateway/run_turn_hygiene.py
+diff --git a/gateway/run_turn_hygiene.py b/gateway/run_turn_hygiene.py
+index fcd057982c7..cc56d5fc070 100644
+--- a/gateway/run_turn_hygiene.py
++++ b/gateway/run_turn_hygiene.py
+@@ -203,6 +203,11 @@ class GatewayTurnHygieneMixin:
+                         hs.config_context_length = int(_hyg_custom_ctx)
+         except Exception:
+             pass
++        # LOCAL-PATCH vibe-hygiene-msg-limit (Joseph, 2026-12-25): Vibe ACP keeps and compacts its own
++        # session, and any Hermes-side rewrite or clip forces a full-history resend, so the message-count
++        # trigger and payload clip stay far away; the token threshold still applies.
++        if "mistral-vibe-acp" in f"{hs.provider or ''} {hs.model or ''}":
++            hs.hard_msg_limit = max(hs.hard_msg_limit, 5000)
+         return hs
+ 
+     async def _hmwa_hygiene_plan(self, hs, history, session_entry, session_key):

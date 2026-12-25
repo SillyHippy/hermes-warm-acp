@@ -69,7 +69,7 @@ _POISON_MARKERS = ("billing_vibe_budget_exhausted", "backend_out_of_capacity", "
 # multi-tool turn: 131s (harness bash call + model think). Guard defaults to
 # 300s (~2.3x that) and any session/update counts as liveness.
 _IDLE_GUARD_ENV = "HERMES_ACP_STREAM_IDLE_TIMEOUT"
-_IDLE_GUARD_DEFAULT_SECONDS = 300.0
+_IDLE_GUARD_DEFAULT_SECONDS = 180.0  # 2026-12-25: was 300; measured legit gap is 131s
 # Bump when the guard's behaviour changes; also visible in plugin.yaml.
 _IDLE_GUARD_VERSION = "1.1.0"
 # VIBE_SETUP_IDLE_GUARD: setup requests use the same silence window as session/prompt,
@@ -238,7 +238,7 @@ _VIBE_WARM_POOLS: "dict[tuple, _SharedWarmPool]" = {}
 _SEAT_IDLE_ENV = "VIBE_SEAT_IDLE_SECONDS"
 _SEAT_IDLE_DEFAULT = 1800.0
 _SPARES_ENV = "VIBE_WARM_SPARES"
-_SPARES_DEFAULT = 1
+_SPARES_DEFAULT = 2  # 2026-12-25: was 1
 _SEAT_WAIT_SECONDS = 60.0
 _RECORDS_MAX = 512
 _RECORD_TTL_SECONDS = 7 * 24 * 3600.0
@@ -254,6 +254,54 @@ def _env_float(name: str, default: float) -> float:
 
 def _seat_log(event: str, **fields: Any) -> None:
     _dbg_log("SEAT " + event + " " + " ".join("%s=%s" % (k, fields[k]) for k in sorted(fields)))
+
+
+# VIBE_RECORDS_ON_DISK: reopen records outlive a gateway restart so a returning thread reopens its
+# saved Vibe session instead of resending its whole history. Shared by every process of this Hermes
+# home, so writes merge under a file lock.
+def _records_path() -> str:
+    home = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    return os.path.join(home, "state", "vibe_acp_session_records.json")
+
+
+def _records_disk_read(path: str) -> dict[str, dict[str, Any]]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def _records_disk_load() -> dict[str, dict[str, Any]]:
+    cutoff = time.time() - _RECORD_TTL_SECONDS
+    rows = [(k, v) for k, v in _records_disk_read(_records_path()).items() if float(v.get("ts") or 0) >= cutoff]
+    return dict(sorted(rows, key=lambda kv: float(kv[1].get("ts") or 0))[-_RECORDS_MAX:])
+
+
+def _records_disk_update(key: str, record: dict[str, Any] | None) -> None:
+    import fcntl
+
+    path = _records_path()
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path + ".lock", "a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            data = _records_disk_read(path)
+            if record is None:
+                data.pop(key, None)
+            else:
+                data[key] = record
+            cutoff = time.time() - _RECORD_TTL_SECONDS
+            rows = sorted(((k, v) for k, v in data.items() if float(v.get("ts") or 0) >= cutoff),
+                          key=lambda kv: float(kv[1].get("ts") or 0))[-_RECORDS_MAX:]
+            tmp = "%s.%d.tmp" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(dict(rows), fh)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, path)
+    except Exception as exc:
+        _dbg_log("records disk write failed: %r" % (exc,))
 
 
 class _SharedWarmPool:
@@ -278,7 +326,7 @@ class _SharedWarmPool:
         self.refcount = 0
         self.reaper = None
         self.seats: dict[str, _WarmSlot] = {}
-        self.records: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self.records: "OrderedDict[str, dict[str, Any]]" = OrderedDict(_records_disk_load())
         self.spare_target = max(0, int(_env_float(_SPARES_ENV, _SPARES_DEFAULT)))
         self.warming = 0
         self.janitor: threading.Thread | None = None
@@ -356,6 +404,8 @@ def _forget_session(session_id: Any, *, forget_record: bool, reason: str) -> Non
                     _retire_locked(pool, slot, reason)
             if forget_record:
                 pool.records.pop(key, None)
+    if forget_record:
+        _records_disk_update(key, None)
 
 
 def _on_session_finalize(session_id: Any = None, **_: Any) -> None:
@@ -655,11 +705,14 @@ class WarmACPClient:
         with pool.lock:
             pool.records[session_key] = {
                 "session_id": str((entry.get("session") or {}).get("sessionId") or ""),
-                "model": entry.get("model"), "fingerprint": entry.get("fingerprint"), "ts": time.time(),
+                "model": entry.get("model"), "fingerprint": entry.get("fingerprint"),
+                "count": entry.get("count"), "ts": time.time(),
             }
             pool.records.move_to_end(session_key)
             while len(pool.records) > _RECORDS_MAX:
                 pool.records.popitem(last=False)
+            record = dict(pool.records[session_key])
+        _records_disk_update(session_key, record)
 
     # -- warm request driver -----------------------------------------------
     def _drive_session(
@@ -806,13 +859,32 @@ class WarmACPClient:
                 if turn_messages[-1].get("role") == "user" and turn_messages[-2].get("role") == "assistant":
                     prefix = turn_messages[:-2]
             prefix_fp = _history_fingerprint(prefix, requested_model) if prefix is not None else None
+            total = len(turn_messages or [])
+
+            def _delta_start(entry):
+                # VIBE_DELTA_RESUME: the Vibe session already holds the first ``count`` messages
+                # plus its own reply, so a history that merely grew past it (a cut-off reply kept
+                # as a stub, tool results, an extra user message) resumes with only the new tail.
+                n = (entry or {}).get("count")
+                if (not isinstance(n, int) or n <= 0 or n >= total
+                        or entry.get("model") != requested_model
+                        or _history_fingerprint(turn_messages[:n], requested_model) != entry.get("fingerprint")):
+                    return None
+                if isinstance(turn_messages[n], dict) and turn_messages[n].get("role") == "assistant":
+                    n += 1
+                last = turn_messages[-1] if total else None
+                if n >= total or not isinstance(last, dict) or last.get("role") == "assistant":
+                    return None
+                return n
+
             held = slot.sessions.get(session_key) if session_key else None
             reopened = False
-            if held is None and session_key and prefix_fp is not None and not slot.ephemeral:
+            if held is None and session_key and not slot.ephemeral:
                 with self._pool.lock:
                     record = dict(self._pool.records.get(session_key) or {})
                 if (record.get("session_id") and record.get("model") == requested_model
-                        and record.get("fingerprint") == prefix_fp):
+                        and ((prefix_fp is not None and record.get("fingerprint") == prefix_fp)
+                             or _delta_start(record) is not None)):
                     # VIBE_SESSION_REOPEN: this session's process was retired (idle, rotation,
                     # crash). Vibe saved the conversation on disk; reopen it rather than resend.
                     try:
@@ -820,20 +892,23 @@ class WarmACPClient:
                                                            "cwd": tpl._acp_cwd, "mcpServers": []}) or {}
                         session_ = dict(loaded)
                         session_["sessionId"] = record["session_id"]
-                        held = {"session": session_, "model": record["model"], "fingerprint": record["fingerprint"]}
+                        held = {"session": session_, "model": record["model"], "fingerprint": record["fingerprint"],
+                                "count": record.get("count")}
                         slot.sessions[session_key] = held
                         reopened = True
                     except (WarmACPIdleTimeout, WarmACPWriteTimeout):
                         raise
                     except Exception as exc:
                         _seat_log("reopen_failed", key=session_key, error=str(exc)[:160].replace(" ", "_"))
-            reuse = bool(
+            exact = bool(
                 held and held.get("model") == requested_model and prefix_fp is not None
                 and held.get("fingerprint") == prefix_fp
             )  # VIBE_CONTINUATION_FIRST: same-session continuation is the default; VIBE_SESSION_INVALIDATION below drops to a fresh session only after a failed prompt.
+            delta_at = None if exact or not held else _delta_start(held)
+            reuse = exact or delta_at is not None
             if reuse:
                 session = held["session"]
-                prompt_source = [turn_messages[-1]]
+                prompt_source = [turn_messages[-1]] if exact else list(turn_messages[delta_at:])
             else:
                 if session_key:
                     slot.sessions.pop(session_key, None)
@@ -877,6 +952,7 @@ class WarmACPClient:
                 entry = {
                     "session": session, "model": requested_model,
                     "fingerprint": _history_fingerprint(turn_messages, requested_model),
+                    "count": len(turn_messages),
                 }
                 slot.sessions[session_key] = entry
                 if not slot.ephemeral:
@@ -886,6 +962,7 @@ class WarmACPClient:
             _seat_log("turn", key=session_key or "-", mode=("reuse" if reuse and not reopened else
                                                            "reopen" if reopened else "new"),
                       model=requested_model, prompt_chars=len(prompt_text or ""), images=len(image_blocks),
+                      delta=(len(turn_messages or []) - delta_at) if delta_at is not None else 0,
                       context_tokens=(slot.last_usage or {}).get("used"),
                       session_prompt_tokens=meta.get("promptTokens"), session_cached_tokens=meta.get("cachedTokens"),
                       session_cost_usd=cost.get("amount") if isinstance(cost, dict) else None,
